@@ -122,7 +122,232 @@ final class MacSyncUIPreviewTests: XCTestCase {
             let rows=try SyncActivityLog(path:fixtureDB,readOnly:true).technicalPage()
             let fixtureRuntime=MacSyncRuntime(previewOnly:true)
             try Self.render(TechnicalLogSheet(copy:fixtureRuntime.copy,fixtureRows:rows).allowsHitTesting(false),name:"page-technical-light",scheme:.light,directory:directory,width:1180,height:820)
-            for scheme in [ColorScheme.light, .dark] {
+            try Self.captureAlert(RollbackConfirmation.make(installed:"0.19.5",previous:"0.19.4"),name:"alert-rollback-light",directory:directory)
+            do {
+                
+                let alert = NSAlert()
+                    alert.messageText = "Salvare la configurazione delle cartelle?"
+                    alert.informativeText = "Ogni sorgente verrà associata a una sottocartella omonima. Le sottocartelle mancanti verranno create; le associazioni modificate saranno indicizzate nuovamente. Nessun file sarà eliminato. Sincronizzazione automatica e cancellazioni richiederanno una nuova autorizzazione."
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle:"Salva"); alert.addButton(withTitle:"Annulla")
+                try Self.captureAlert(alert,name:"alert-folder-save-light",directory:directory)
+            }
+            do {
+                
+                let confirm = NSAlert()
+                confirm.messageText = "Cambiare la cartella sorgente?"
+                confirm.informativeText = """
+                MacSync azzererà soltanto l'inventario locale e i job in attesa
+                della precedente sorgente. Nessun file sarà cancellato né
+                sull'iMac né sulla destinazione. La nuova cartella verrà indicizzata.
+                """
+                confirm.alertStyle = .warning
+                confirm.addButton(withTitle: "Modifica sorgente")
+                confirm.addButton(withTitle: "Annulla")
+                try Self.captureAlert(confirm,name:"alert-folder-change-light",directory:directory)
+            }
+            do {
+                
+                let confirmation = NSAlert()
+        confirmation.alertStyle = .warning
+        confirmation.messageText = "Azzerare tutti i dati di MacSync?"
+        confirmation.informativeText = "Verranno eliminati configurazione, database, coda, registri e backup interni. I file nelle cartelle sincronizzate e le voci del Portachiavi restano intatti. MacSync chiuderà le attività, si riavvierà automaticamente e mostrerà la conferma solo dopo il ripristino verificato."
+        confirmation.addButton(withTitle: "Annulla")
+        confirmation.addButton(withTitle: "Azzera e riavvia")
+                try Self.captureAlert(confirmation,name:"alert-reset-all-light",directory:directory)
+            }
+            do {
+                let enabled=true
+                let confirm=NSAlert()
+        confirm.messageText=enabled ? "Ignorare i file .DS_Store?" : "Includere i file .DS_Store?"
+        confirm.informativeText="Nessun file verrà eliminato. È necessaria una nuova verifica archivio prima di riprendere la sincronizzazione."
+        confirm.addButton(withTitle:"Conferma"); confirm.addButton(withTitle:"Annulla")
+                try Self.captureAlert(confirm,name:"alert-ds-store-light",directory:directory)
+            }
+            do {
+                
+                let confirm=NSAlert()
+        confirm.messageText="Svuotare la coda di sincronizzazione?"
+        confirm.informativeText="Verrà creato un backup verificato del database. Nessun file sul Mac o sul server verrà eliminato. Le copie e le cancellazioni rimarranno sospese fino a una nuova verifica archivio avviata manualmente."
+        confirm.alertStyle = .warning
+        confirm.addButton(withTitle:"Svuota coda")
+        confirm.addButton(withTitle:"Annulla")
+                try Self.captureAlert(confirm,name:"alert-queue-reset-light",directory:directory)
+            }
+            do {
+                var settings=ArchiveAuditSettings();settings.mode = .quick
+                let alert = NSAlert()
+            alert.messageText = "Avviare verifica archivio?"
+            alert.informativeText = (settings.mode == .intelligent
+                ? "Confronta percorsi, dimensioni e date (tolleranza 2 secondi); utilizza SHA-256 selettivo sui file dubbi. "
+                : "La verifica rapida confronta percorsi, dimensioni e date (tolleranza 2 secondi), senza leggere il contenuto. ")
+                + "I file con metadati corrispondenti saranno segnalati come allineati. Le copie pendenti già corrispondenti possono essere chiuse secondo i criteri di verifica scelti; eventi successivi, operazioni incerte e job storici ambigui rimangono in coda. "
+                + "Le differenze sicure saranno accodate senza duplicare job pendenti, dopo un backup del database. "
+                + "File e cartelle validi presenti soltanto sul server saranno accodati per l’eliminazione. Nessuna cancellazione durante la verifica; esecuzione solo con mirror autorizzato."
+            alert.addButton(withTitle:"Avvia verifica"); alert.addButton(withTitle:"Annulla")
+                try Self.captureAlert(alert,name:"alert-audit-quick-light",directory:directory)
+            }
+            do {
+                var settings=ArchiveAuditSettings();settings.mode = .intelligent
+                let alert = NSAlert()
+            alert.messageText = "Avviare verifica archivio?"
+            alert.informativeText = (settings.mode == .intelligent
+                ? "Confronta percorsi, dimensioni e date (tolleranza 2 secondi); utilizza SHA-256 selettivo sui file dubbi. "
+                : "La verifica rapida confronta percorsi, dimensioni e date (tolleranza 2 secondi), senza leggere il contenuto. ")
+                + "I file con metadati corrispondenti saranno segnalati come allineati. Le copie pendenti già corrispondenti possono essere chiuse secondo i criteri di verifica scelti; eventi successivi, operazioni incerte e job storici ambigui rimangono in coda. "
+                + "Le differenze sicure saranno accodate senza duplicare job pendenti, dopo un backup del database. "
+                + "File e cartelle validi presenti soltanto sul server saranno accodati per l’eliminazione. Nessuna cancellazione durante la verifica; esecuzione solo con mirror autorizzato."
+            alert.addButton(withTitle:"Avvia verifica"); alert.addButton(withTitle:"Annulla")
+                try Self.captureAlert(alert,name:"alert-audit-intelligent-light",directory:directory)
+            }
+            do {
+                
+                let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Abilitare le cancellazioni speculari?"
+        alert.informativeText = """
+        MacSync potrà rimuovere dalla destinazione file e cartelle assenti dalla sorgente, inclusi gli elementi già accodati e quelli rilevati dalla verifica archivio. Se il recupero è disabilitato, la rimozione sarà definitiva.
+
+        L'autorizzazione vale soltanto per le coppie già verificate. Ogni eliminazione viene rivalidata prima dell'esecuzione. Le protezioni tecniche restano sempre attive; le protezioni quantitative sono facoltative. Usa esclusivamente dati di prova.
+        """
+        alert.addButton(withTitle: "Abilita cancellazioni speculari")
+        alert.addButton(withTitle: "Annulla")
+                try Self.captureAlert(alert,name:"alert-mirror-light",directory:directory)
+            }
+            do {
+                let reason="Soglia di cancellazione superata (dati dimostrativi)."
+                let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Rimuovere il blocco di sicurezza?"
+            alert.informativeText = reason + "\n\nControlla le sorgenti e gli eventi pendenti. Se le soglie sono ancora superate, MacSync si bloccherà di nuovo al prossimo ciclo. Nessun file viene eliminato da questo pulsante."
+            alert.addButton(withTitle: "Ho verificato — rimuovi blocco")
+            alert.addButton(withTitle: "Annulla")
+                try Self.captureAlert(alert,name:"alert-mirror-unlock-light",directory:directory)
+            }
+            do {
+                let policy=try MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil)
+                let warning = NSAlert()
+        warning.alertStyle = .warning
+        warning.messageText = "Avviare la sincronizzazione?"
+        let deleteWarning: String
+        if !policy.enabled {
+            deleteWarning = "La cancellazione speculare è DISABILITATA."
+        } else if policy.recoveryEnabled {
+            deleteWarning = "I file eliminati saranno SPOSTATI in .macsync-recovery. "
+                + (policy.retentionDays.map { "Verranno rimossi automaticamente dopo \($0) giorni." }
+                    ?? "Non verranno eliminati automaticamente.")
+        } else {
+            deleteWarning = "ATTENZIONE: le cancellazioni saranno DEFINITIVE, SENZA RECUPERO MacSync."
+        }
+        warning.informativeText = """
+        MacSync può creare e SOVRASCRIVERE file nella cartella di destinazione.
+        Seleziona ESCLUSIVAMENTE cartelle con DATI DI PROVA.
+
+        \(deleteWarning)
+
+        Le cancellazioni anteriori all'autorizzazione persistente non saranno eseguite.
+        Le protezioni tecniche restano obbligatorie; i limiti quantitativi sono facoltativi.
+        Avviare questa sessione non modifica l'autorizzazione alle cancellazioni.
+        """
+        warning.addButton(withTitle: "Avvia sincronizzazione")
+        warning.addButton(withTitle: "Annulla")
+                try Self.captureAlert(warning,name:"alert-sync-start-light",directory:directory)
+            }
+            do {
+                
+                let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Abilitare le copie automatiche dopo il login?"
+            alert.informativeText = """
+            Se abilitate, MacSync potrà CREARE e SOVRASCRIVERE file
+            automaticamente nella destinazione già configurata, senza
+            nuove conferme a ogni login. Le cancellazioni speculari saranno
+            eseguite soltanto se già autorizzate nelle relative impostazioni.
+
+            FUNZIONE SPERIMENTALE: usa esclusivamente cartelle con
+            dati di prova, non l'archivio di produzione originale.
+            """
+            alert.addButton(withTitle: "Abilita copie automatiche")
+            alert.addButton(withTitle: "Annulla")
+                try Self.captureAlert(alert,name:"alert-automatic-copy-light",directory:directory)
+            }
+            do {
+                let count=12
+                let approval = NSAlert()
+        approval.alertStyle = .warning
+        approval.messageText = "Eliminare \(count) file temporanei MacSync?"
+        approval.informativeText = """
+        Solo file UUID.partial vecchi di almeno 7 giorni, nella cartella
+        .macsync-staging. Verranno ricontrollati prima della rimozione.
+        Non verranno toccate fotografie o copie di backup.
+        Le copie devono rimanere arrestate.
+        """
+        approval.addButton(withTitle: "Elimina temporanei verificati")
+        approval.addButton(withTitle: "Annulla")
+                try Self.captureAlert(approval,name:"alert-staging-cleanup-light",directory:directory)
+            }
+            do {
+                
+                let warning = NSAlert()
+        warning.alertStyle = .informational
+        warning.messageText = "Verificare i file già copiati con SHA-256?"
+        warning.informativeText = """
+        MacSync confronterà il contenuto dei file già presenti in Sorgente e
+        Destinazione e leggerà integralmente entrambi i file. Per esempio, per 100 GB
+        potrebbe leggere circa 200 GB complessivi, di cui fino a 100 GB
+        attraverso la VPN. NON trasferirà o cancellerà alcun file.
+        Soltanto una conferma successiva potrà allineare la coda SQLite.
+        """
+        warning.addButton(withTitle: "Avvia verifica in sola lettura")
+        warning.addButton(withTitle: "Annulla")
+                try Self.captureAlert(warning,name:"alert-seed-sha256-light",directory:directory)
+            }
+            do {
+                let items=MacSyncRuntime(previewOnly:true)
+                items.copy.populateScreenshotFixture(page:.names,entries:[],cycle:nil)
+                let decision=NamePromptDecision(timeout:60)
+                let demo=items.copy.incompatibleNames
+                let alert=NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText="Rettifica nomi incompatibili"
+        alert.informativeText="\(demo.count) elementi in attesa. Verranno rinominati solo nelle sorgenti locali. Annulla per sincronizzare gli altri elementi."
+        alert.addButton(withTitle:"Rettifica e prosegui")
+        alert.addButton(withTitle:"Annulla rettifica")
+        alert.buttons.first?.isEnabled=demo.contains{ NameRectification.proposedName($0.name) != nil }
+        alert.buttons.first?.keyEquivalent=""
+        alert.buttons.last?.keyEquivalent="\u{1b}"
+        let text=NSMutableAttributedString(string:"")
+        let normal=[NSAttributedString.Key.font:NSFont.systemFont(ofSize:12),
+                    .foregroundColor:NSColor.labelColor]
+        let emphasized=[NSAttributedString.Key.font:NSFont.boldSystemFont(ofSize:14),
+                        .foregroundColor:NSColor.labelColor]
+        for row in demo {
+            text.append(NSAttributedString(string:row.displayName+"\n",attributes:emphasized))
+            let proposed=NameRectification.proposedName(row.name) ?? "Correzione manuale necessaria"
+            text.append(NSAttributedString(string:"Nome proposto: "+proposed+"\n",attributes:emphasized))
+            let detail=(row.isDirectory ? "Cartella · \(row.affectedDescendants) elementi contenuti" : "File")+" · "+row.reason
+            text.append(NSAttributedString(string:detail+"\n"+row.rootPath+"/"+row.relativePath+"\n\n",attributes:normal))
+        }
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:510,height:270))
+        scroll.hasVerticalScroller=true; scroll.borderType = .bezelBorder
+        let view=NSTextView(frame:scroll.bounds)
+        view.isEditable=false; view.isSelectable=true
+        view.autoresizingMask=[.width]
+        view.isVerticallyResizable=true
+        view.textContainer?.widthTracksTextView=true
+        view.textStorage?.setAttributedString(text)
+        scroll.documentView=view
+        let countdown=NSTextField(labelWithString:"Annullamento automatico tra \(decision.remaining) s")
+        countdown.font = .monospacedDigitSystemFont(ofSize:13,weight:.medium)
+        let stack=NSStackView(views:[scroll,countdown])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing=8
+        stack.frame=NSRect(x:0,y:0,width:510,height:300)
+        scroll.widthAnchor.constraint(equalToConstant:510).isActive=true
+        scroll.heightAnchor.constraint(equalToConstant:270).isActive=true
+        alert.accessoryView=stack
+                try Self.captureAlert(alert,name:"alert-name-auto-light",directory:directory)
+            }
+            for scheme in [ColorScheme.light] {
                 let suffix = scheme == .dark ? "dark" : "light"
                 try Self.render(folderExample, name: "folders-\(suffix)", scheme: scheme, directory: directory)
                 try Self.render(summaryExample, name: "summary-\(suffix)", scheme: scheme, directory: directory)
@@ -163,11 +388,42 @@ final class MacSyncUIPreviewTests: XCTestCase {
                         lastAudit = report
                     }
                     runtime.copy.populateScreenshotFixture(page: page, entries: try log.recent(), cycle: try history.cycles(limit: 1).first, lastAudit: lastAudit)
+                    runtime.copy.useScreenshotDatabase(db)
+                    if page == .history {
+                        let j=try ChangeJournal(path:db)
+                        for (root,file,kind) in [("photo-uploads","Samsung_A57/Display.psd",ChangeKind.upsert),("photo-editing","iPhone_15/IMG_0042.dng",.upsert),("photo-uploads","Old/IMG_0001.jpg",.delete)] {
+                            _=try j.enqueue(rootID:root,relativePath:file,kind:kind)
+                        }
+                        if let job=try j.pending().first {
+                            try history.append(cycleID:"demo-cycle",event:SyncCycleEvent(kind:.newFile,job:job,mapping:nil,bytes:52000000,detail:"Copia dimostrativa"))
+                        }
+                        try Self.render(QueuePreviewSheet(copy:runtime.copy,model:runtime.model).allowsHitTesting(false),
+                            name:"page-sheet-queue-light",scheme:scheme,directory:directory,width:1020,height:720)
+                        try Self.render(SyncHistorySheet(copy:runtime.copy,model:runtime.model,initialMetric:nil).allowsHitTesting(false),
+                            name:"page-sheet-history-summary-light",scheme:scheme,directory:directory,width:850,height:730)
+                        try Self.render(HistoryDetailsSheet(copy:runtime.copy,model:runtime.model,metric:.new,cycleID:"demo-cycle",sessionID:nil,roots:["photo-uploads","photo-editing"]).allowsHitTesting(false),
+                            name:"page-sheet-history-details-light",scheme:scheme,directory:directory,width:1000,height:540)
+                    }
+                    if page == .names {
+                        let panel=IncompatibleNamesPanel(copy:runtime.copy,model:runtime.model,runtime:runtime,previewDirectories:false)
+                        try Self.render(panel.allowsHitTesting(false),name:"page-names-files-light",scheme:scheme,directory:directory,width:1180,height:820)
+                        try Self.render(panel.confirmationContent(NameConfirmation(items:runtime.copy.incompatibleNames)).allowsHitTesting(false),
+                            name:"page-sheet-name-confirmation-light",scheme:scheme,directory:directory,width:650,height:500)
+                    }
+                    if page == .overview {
+                        let live=MacSyncRuntime(previewOnly:true)
+                        live.copy.populateScreenshotFixture(page:.overview,entries:try log.recent(),cycle:try history.cycles(limit:1).first)
+                        let liveScreen=MacSyncConfigurationView(model:live.model,copy:live.copy,runtime:live,settings:live.settings,destinations:live.destinations,initialPage:.overview,previewScheme:.light)
+                        try Self.render(liveScreen.allowsHitTesting(false),name:"page-overview-sync-light",scheme:scheme,directory:directory,width:1180,height:820)
+                        try Self.render(MacSyncStatusMenu(model:live.model,copy:live.copy,runtime:live).allowsHitTesting(false),
+                            name:"page-menu-bar-light",scheme:scheme,directory:directory,width:255,height:250)
+                    }
                     let screen = MacSyncConfigurationView(model: runtime.model, copy: runtime.copy, runtime: runtime, settings: runtime.settings, destinations: runtime.destinations, initialPage: page, previewScheme: scheme)
                         .allowsHitTesting(false)
                     try Self.render(screen, name: "page-\(pageKey(page))-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
-                    try Self.render(screen, name: "compact-\(pageKey(page))-\(suffix)", scheme: scheme, directory: directory, width: 1020, height: 720)
-                    try Self.render(screen, name: "minimum-\(pageKey(page))-\(suffix)", scheme: scheme, directory: directory, width: 980, height: 660)
+                    if [.settings,.folders,.schedule,.overview].contains(page) {
+                        try Self.render(screen,name:"page-tall-\(pageKey(page))-\(suffix)",scheme:scheme,directory:directory,width:1180,height:1400)
+                    }
                     if page == .folders {
                         runtime.populateFolderHealthPreview()
                         let errorScreen=MacSyncConfigurationView(model:runtime.model,copy:runtime.copy,runtime:runtime,settings:runtime.settings,destinations:runtime.destinations,initialPage:.folders,previewScheme:scheme).allowsHitTesting(false)
@@ -177,11 +433,40 @@ final class MacSyncUIPreviewTests: XCTestCase {
                         runtime.copy.populateScreenshotFixture(page: page, entries: try log.recent(), cycle: try history.cycles(limit: 1).first, lastAudit: lastAudit, auditInProgress: false)
                         let idle = MacSyncConfigurationView(model: runtime.model, copy: runtime.copy, runtime: runtime, settings: runtime.settings, destinations: runtime.destinations, initialPage: page, previewScheme: scheme).allowsHitTesting(false)
                         try Self.render(idle, name: "idle-audit-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
-                        try Self.render(idle, name: "compact-idle-audit-\(suffix)", scheme: scheme, directory: directory, width: 1020, height: 720)
+                        if let report=lastAudit {
+                            try Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:nil).allowsHitTesting(false),
+                                name:"page-sheet-audit-all-light",scheme:scheme,directory:directory,width:1000,height:600)
+                            for kind in [AuditFindingKind.matching,.missing,.different,.extra] {
+                                try Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:kind).allowsHitTesting(false),
+                                    name:"page-sheet-audit-\(kind.rawValue)-light",scheme:scheme,directory:directory,width:1000,height:600)
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    @MainActor
+    private static func captureAlert(_ alert:NSAlert,name:String,directory:URL)throws {
+        _=NSApplication.shared
+        alert.layout()
+        let window=alert.window
+        window.appearance=NSAppearance(named:.aqua)
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        let view=try XCTUnwrap(window.contentView)
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+        let bounds=view.bounds
+        XCTAssertGreaterThan(bounds.width,20)
+        XCTAssertGreaterThan(bounds.height,20)
+        let bitmap=try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(ceil(bounds.width*2)),pixelsHigh:Int(ceil(bounds.height*2)),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0))
+        bitmap.size=bounds.size
+        view.cacheDisplay(in:bounds,to:bitmap)
+        let png=try XCTUnwrap(bitmap.representation(using:.png,properties:[:]))
+        try png.write(to:directory.appendingPathComponent(name+".png"),options:.atomic)
     }
 
     private func pageKey(_ page: MacSyncPage) -> String {
@@ -280,12 +565,12 @@ final class MacSyncUIPreviewTests: XCTestCase {
         window.orderFrontRegardless()
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.85))
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
         XCTAssertEqual(host.bounds.width, CGFloat(width), accuracy: 0.5, "Unexpected host width: \(name)")
         XCTAssertEqual(host.bounds.height, CGFloat(height), accuracy: 0.5, "Unexpected host height: \(name)")
-        if name.contains("-audit-") {
+        if name.hasPrefix("page-audit-") || name.hasPrefix("idle-audit-") {
             let frames = auditBounds.snapshot()
             let idle = name.contains("idle-")
             let required = idle ? ["operation","start","maintenance","lastResult"] : ["operation","progress","cancel","maintenance","lastResult"]

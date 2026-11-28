@@ -1,0 +1,44 @@
+name: MacSync 0.19.5 light native GUI capture
+on:
+  push:
+    branches: [capture-v0195-gui-light]
+    paths:
+      - 'Tests/MacSyncUIPreviewTests/**'
+      - '.github/workflows/v0195-gui-capture.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare actual branding
+        run: |
+          python3 -m venv "$RUNNER_TEMP/macsync-packaging"
+          "$RUNNER_TEMP/macsync-packaging/bin/python" -m pip install --disable-pip-version-check -r Packaging/requirements-packaging.txt
+          bash Packaging/prepare-branding.sh "$RUNNER_TEMP/macsync-branding" "$RUNNER_TEMP/macsync-packaging/bin/python"
+      - name: Capture actual production views and native alerts with synthetic fixtures
+        env:
+          MACSYNC_UI_PREVIEW_DIR: ${{ runner.temp }}/macsync-ui-previews
+          MACSYNC_BRAND_PREVIEW_DIR: ${{ runner.temp }}/macsync-branding
+        run: swift test -Xswiftc -warnings-as-errors --filter MacSyncUIPreviewTests/testRenderProductionComponents
+      - name: Verify primary pages and enumerate PNG outputs
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/macsync-ui-previews"
+          for page in overview folders schedule audit names history settings; do test -s "$dir/page-$page-light.png"; done
+          for page in queue history-summary history-details audit-all name-confirmation; do test -s "$dir/page-sheet-$page-light.png"; done
+          test -s "$dir/alert-rollback-light.png"
+          ls -lh "$dir"/*.png
+          find "$dir" -name '*.png' -maxdepth 1 | wc -l
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: MacSync-0.19.5-GUI-Light
+          path: ${{ runner.temp }}/macsync-ui-previews/*.png
+          if-no-files-found: warn
+          retention-days: 7

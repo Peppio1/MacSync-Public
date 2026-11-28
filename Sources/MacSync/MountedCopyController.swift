@@ -167,10 +167,21 @@ final class MountedCopyController: ObservableObject {
     @Published private(set) var historyWarning = ""
     private(set) var historySessionID = UUID().uuidString
 
-    func historyPath() throws -> String { try Self.databaseURL().path }
+    private var screenshotDatabasePath:String?
+    func useScreenshotDatabase(_ path:String) {
+        guard previewOnly else { return }
+        screenshotDatabasePath=path
+    }
+    func historyPath() throws -> String {
+        if previewOnly {
+            guard let screenshotDatabasePath else { throw JournalError.database("Preview fixture unavailable") }
+            return screenshotDatabasePath
+        }
+        return try Self.databaseURL().path
+    }
     /// Independent SQLite read, never waits behind the transfer worker.
     func queuePreview(search:String,kind:String,status:String,offset:Int) async throws -> QueuePreviewPage {
-        guard !previewOnly else { return .init(rows:[],hasMore:false) }
+        guard !previewOnly || screenshotDatabasePath != nil else { return .init(rows:[],hasMore:false) }
         let path=try historyPath()
         let cursor=liveProgress?.queueCursor
         let cutoff=mirrorEnabled ? mirrorAuthorization?.queuePreviewCutoff : nil

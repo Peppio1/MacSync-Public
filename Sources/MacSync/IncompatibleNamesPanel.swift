@@ -15,7 +15,7 @@ private struct NameSelectionRequest: Equatable {
     let namesRevision: Int
 }
 
-private struct NameConfirmation: Identifiable {
+struct NameConfirmation: Identifiable {
     let id = UUID()
     let items: [IncompatibleName]
 }
@@ -36,6 +36,11 @@ struct IncompatibleNamesPanel:View {
     @State private var selectedRows:[IncompatibleName]=[]
     @State private var selectionRevision=0
     @State private var resolvedSelection:NameSelectionRequest?
+
+    init(copy:MountedCopyController,model:MacSyncViewModel,runtime:MacSyncRuntime,previewDirectories:Bool=true) {
+        self.copy=copy;self.model=model;self.runtime=runtime
+        _directories=State(initialValue:runtime.previewOnly ? previewDirectories : true)
+    }
 
     private var listingRequest:NameListingRequest {
         .init(revision:copy.namesRevision,side:"source",directories:directories,
@@ -183,6 +188,12 @@ struct IncompatibleNamesPanel:View {
         .task(id:listingRequest) { await loadPage(listingRequest) }
         .task(id:selectionRequest) { await resolveSelection(selectionRequest) }
         .sheet(item:$confirmation) { snapshot in
+            confirmationContent(snapshot)
+        }
+    }
+
+    // Same view used by the real confirmation sheet and the screenshot test.
+    func confirmationContent(_ snapshot:NameConfirmation)->some View {
             VStack(alignment:.leading,spacing:12) {
                 Text("Conferma rettifica dei nomi").font(.title2.bold())
                 Text("\(snapshot.items.count) elementi selezionati. Verranno rinominati solo nelle sorgenti locali. Le modifiche saranno rilevate dal normale inventario: copia del nuovo percorso e cancellazione del precedente secondo le impostazioni mirror.")
@@ -207,8 +218,8 @@ struct IncompatibleNamesPanel:View {
                     }.buttonStyle(.borderedProminent).disabled(!canSelect || snapshot.items.isEmpty)
                 }
             }.padding(20).frame(width:650,height:500)
-        }
     }
+
     @MainActor private func loadPage(_ request:NameListingRequest) async {
         let items = copy.incompatibleNames
         // Coalesce rapid typing; tab switching and paging remain immediate.

@@ -1796,7 +1796,7 @@ struct SyncIntervalEditor: View {
     }
 }
 
-private struct MacSyncStatusMenu: View {
+struct MacSyncStatusMenu: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var model: MacSyncViewModel
     @ObservedObject var copy: MountedCopyController

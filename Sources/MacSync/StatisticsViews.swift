@@ -370,7 +370,7 @@ struct SyncHistorySheet: View {
     }
 }
 
-private struct HistoryDetailsSheet:View {
+struct HistoryDetailsSheet:View {
     @ObservedObject var copy:MountedCopyController
     @ObservedObject var model:MacSyncViewModel
     let metric:HistoryMetric
@@ -930,7 +930,7 @@ private struct AuditPageRequest: Equatable {
     let offset: Int
 }
 
-private struct AuditResultSheet:View {
+struct AuditResultSheet:View {
     @ObservedObject var model:MacSyncViewModel
     let findings:[AuditFinding]
     let kind:AuditFindingKind?
