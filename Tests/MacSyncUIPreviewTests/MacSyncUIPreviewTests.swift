@@ -156,13 +156,12 @@ final class MacSyncUIPreviewTests: XCTestCase {
         confirmation.addButton(withTitle: "Azzera e riavvia")
                 try Self.captureAlert(confirmation,name:"alert-reset-all-light",directory:directory)
             }
-            do {
-                let enabled=true
+            for enabled in [true,false] {
                 let confirm=NSAlert()
-        confirm.messageText=enabled ? "Ignorare i file .DS_Store?" : "Includere i file .DS_Store?"
-        confirm.informativeText="Nessun file verrà eliminato. È necessaria una nuova verifica archivio prima di riprendere la sincronizzazione."
-        confirm.addButton(withTitle:"Conferma"); confirm.addButton(withTitle:"Annulla")
-                try Self.captureAlert(confirm,name:"alert-ds-store-light",directory:directory)
+                confirm.messageText=enabled ? "Ignorare i file .DS_Store?" : "Includere i file .DS_Store?"
+                confirm.informativeText="Nessun file verrà eliminato. È necessaria una nuova verifica archivio prima di riprendere la sincronizzazione."
+                confirm.addButton(withTitle:"Conferma"); confirm.addButton(withTitle:"Annulla")
+                try Self.captureAlert(confirm,name:enabled ? "alert-ds-store-light" : "alert-ds-store-include-light",directory:directory)
             }
             do {
                 
