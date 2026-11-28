@@ -300,15 +300,22 @@ public enum LocalScanner {
 /// mutations are in a single atomic transaction.
 public final class LocalInventory {
     private var db: OpaquePointer?
+    private let databasePath: String
+    private var selectiveSchemaReady=false
     // Same opt-in policy for monitor, audit and copy writers.
     var experimentalSourceNameLineage = SourceLineageRuntimePolicy.enabled
     var experimentalLineageQueueProtection = SourceLineageRuntimePolicy.enabled
     // Candidate startup is opt-in. Once installed, durable protection remains
     // active even after the process switch is removed; no UI or release default.
-    var experimentalSelectiveNameExceptions = ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_SELECTIVE_NAMES"] == "1"
+    private var selectiveOverride:Bool?
+    var experimentalSelectiveNameExceptions:Bool {
+        get { selectiveOverride ?? (!experimentalSourceNameLineage && ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_SELECTIVE_NAMES"] == "1") }
+        set { selectiveOverride=newValue }
+    }
     var experimentalInventoryLineageLayout = ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_INVENTORY_LINEAGE"] == "1"
 
     public init(path: String) throws {
+        databasePath=path
         var handle: OpaquePointer?
         guard sqlite3_open(path, &handle) == SQLITE_OK else {
             let error = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
@@ -572,6 +579,13 @@ public final class LocalInventory {
         let selective = experimentalSelectiveNameExceptions ? true : try SelectiveNameExceptionStore.installed(selectiveDB)
         guard !selective || !experimentalSourceNameLineage else {
             throw SourceNameLineageStore.Failure.invalid
+        }
+        // Inventory may be the first writer on a new profile. Use the same
+        // canonical journal schema rather than maintaining a second copy of
+        // publication, retry and mirror tables. Do this before BEGIN IMMEDIATE.
+        if selective && !selectiveSchemaReady {
+            _ = try ChangeJournal(path:databasePath)
+            selectiveSchemaReady=true
         }
         let rows = try timing.measure("scan"){try LocalScanner.scan(root: root, subtree: subtree, ignoreDSStore:ignoreDSStore, shouldContinue: shouldContinue, onItem: onItem,
             collectSourceLineageIdentity: experimentalSourceNameLineage || selective)}

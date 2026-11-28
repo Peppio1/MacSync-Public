@@ -2256,7 +2256,13 @@ public final class ChangeJournal {
         return LineageAbsenceSnapshot(sequence:try queueSequence(),scan:columnText(stmt,at:0),event:columnText(stmt,at:1))
     }
 
-    func resolveLineageMissing(rootID:String,rows:[TrackedItem],snapshot:LineageAbsenceSnapshot?,shouldContinue:()->Bool) throws {
+    func ordinaryMoveTargets(rootID:String)throws->[String] {
+        guard let connection else { return [] }
+        return try SelectiveNameExceptionStore.ordinaryMoveTargets(connection,root:rootID)
+    }
+
+    func resolveLineageMissing(rootID:String,rows:[TrackedItem],snapshot:LineageAbsenceSnapshot?,
+                               verifiedTarget:String?=nil,ordinaryTargets:[String:[TrackedItem]]=[:],shouldContinue:()->Bool) throws {
         guard let connection,let snapshot else { return }
         try execute("BEGIN IMMEDIATE TRANSACTION;")
         do {
@@ -2265,7 +2271,11 @@ public final class ChangeJournal {
             }
             try SourceNameLineageStore.resolveMissing(connection,root:rootID,rows:rows,shouldContinue:shouldContinue)
             if try queueRebuildToken() == nil {
-                try SelectiveNameExceptionStore.resolveSimpleDisappearances(connection,root:rootID,rows:rows,shouldContinue:shouldContinue)
+                try SelectiveNameExceptionStore.resolveSimpleDisappearances(connection,root:rootID,rows:rows,verifiedTarget:verifiedTarget,shouldContinue:shouldContinue)
+                if let verifiedTarget,!ordinaryTargets.isEmpty {
+                    try SelectiveNameExceptionStore.resolveOrdinaryMoves(connection,root:rootID,sourceRows:rows,
+                        targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,shouldContinue:shouldContinue)
+                }
             }
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             try execute("COMMIT;")

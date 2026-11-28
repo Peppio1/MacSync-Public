@@ -742,13 +742,38 @@ public final class MirrorDeletionWorker {
                 try self.verifyRoots(mapping, baseline)
                 if !availableRoots.contains(job.rootID) {
                     let absenceSnapshot=try journal.lineageAbsenceSnapshot(rootID:job.rootID)
-                    let currentInventory = try LocalScanner.scan(root: mapping.source,shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() })
+                    let ordinaryPaths=try journal.ordinaryMoveTargets(rootID:job.rootID)
+                    let currentInventory = try LocalScanner.scan(root: mapping.source,shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() },
+                        collectSourceLineageIdentity:!ordinaryPaths.isEmpty)
+                    let verifiedTarget=try DirectoryBinding.encoded(mapping.target)
                     if authorization != nil && protections.emptyEnabled && currentInventory.isEmpty {
                         let reason = job.rootID + ": Sorgente completamente vuota"
                         try journal.latchMirrorBlock(reason)
                         throw MirrorDeletionFailure.bulkDeletion(reason)
                     }
+                    // Only inspect the new subtree of a compatible move, never
+                    // enumerate the entire destination for an ordinary mirror.
+                    var ordinaryTargets:[String:[TrackedItem]]=[:]
+                    let listing=AuditDirectoryListingCache()
+                    for path in ordinaryPaths {
+                        if cancellation.isCancelled || !operationAllowed() { throw SeedVerificationError.cancelled }
+                        do {
+                            var parent=mapping.target
+                            for part in path.split(separator:"/").map(String.init) {
+                                let aliases=try listing.aliases(for:part,in:parent)
+                                guard aliases.count==1,aliases[0].utf8.elementsEqual(part.utf8) else { throw MountedCopyError.destinationConflict }
+                                parent.appendPathComponent(part)
+                            }
+                            guard parent.resolvingSymlinksInPath().path==parent.path else { throw MountedCopyError.destinationConflict }
+                            ordinaryTargets[path]=try LocalScanner.scan(root:mapping.target,subtree:parent,excludeManaged:true,preferPOSIXMetadata:true,
+                                shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() })
+                        } catch SeedVerificationError.cancelled { throw SeedVerificationError.cancelled }
+                        catch { continue } // Uncertain new path keeps its veto.
+                    }
+                    try verifyRoots(mapping,baseline)
+                    guard try DirectoryBinding.encoded(mapping.target)==verifiedTarget else { throw MountedCopyError.volumeChanged }
                     try journal.resolveLineageMissing(rootID:job.rootID,rows:currentInventory,snapshot:absenceSnapshot,
+                        verifiedTarget:verifiedTarget,ordinaryTargets:ordinaryTargets,
                         shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() })
                     availableRoots.insert(job.rootID)
                 }
