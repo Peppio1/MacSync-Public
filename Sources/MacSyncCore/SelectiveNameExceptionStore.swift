@@ -73,7 +73,8 @@ enum SelectiveNameExceptionStore {
                 source_binding TEXT NOT NULL,target_binding TEXT NOT NULL,
                 original_path TEXT NOT NULL,current_path TEXT,
                 identity BLOB CHECK(identity IS NULL OR length(identity)=33),
-                kind TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('missing','incompatible','returned','moved','ambiguous'))
+                kind TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('missing','incompatible','returned','moved','ambiguous')),
+                observed_sequence INTEGER
             );
             CREATE INDEX idx_selective_exception_identity ON selective_name_exception(root_id,source_binding,target_binding,identity);
             CREATE INDEX idx_selective_exception_root ON selective_name_exception(root_id);
@@ -94,9 +95,22 @@ enum SelectiveNameExceptionStore {
     }
 
     private static func installObservationSequence(_ db:OpaquePointer)throws {
+        // The caller already owns BEGIN IMMEDIATE. Schema changes must
+        // participate in that transaction; do not start or commit another.
         // NULL for pre-migration exceptions: never invent an old queue floor.
-        try SQLiteConnectionSetup.addColumnIfMissing(db,table:"selective_name_exception",column:"observed_sequence",
-            sql:"ALTER TABLE selective_name_exception ADD COLUMN observed_sequence INTEGER;")
+        guard sqlite3_get_autocommit(db)==0 else { throw SourceNameLineageStore.Failure.transactionRequired }
+        let q=try prepare(db,"PRAGMA table_info(selective_name_exception);")
+        var hasColumn=false
+        var rc=sqlite3_step(q)
+        while rc==SQLITE_ROW {
+            if let name=sqlite3_column_text(q,1),String(cString:name)=="observed_sequence" { hasColumn=true }
+            rc=sqlite3_step(q)
+        }
+        sqlite3_finalize(q)
+        guard rc==SQLITE_DONE else { throw fail(db) }
+        if !hasColumn {
+            try exec(db,"ALTER TABLE selective_name_exception ADD COLUMN observed_sequence INTEGER;")
+        }
     }
 
     private static func restorationInstalled(_ db:OpaquePointer)throws->Bool {

@@ -4,6 +4,7 @@ on:
     branches: [probe-v0195-checklist-completion]
     paths:
       - 'Tests/MacSyncCoreTests/ChecklistCompletionTests.swift'
+      - 'Tests/MacSyncCoreTests/SelectiveNameExceptionTests.swift'
       - 'Sources/MacSyncCore/LocalInventory.swift'
       - 'Sources/MacSyncCore/SelectiveNameExceptionStore.swift'
       - 'Sources/MacSyncCore/ChangeJournal.swift'
@@ -13,70 +14,43 @@ on:
 permissions:
   contents: read
 jobs:
-  local-checklist:
+  sqlite-preflight:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Overwrite sizes and concurrent transfer
-        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testEmptyDirectoryAndGrowingShrinkingOverwrite|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy'
-      - name: Case-only spelling diagnostic (known deferred feature)
-        if: always()
-        continue-on-error: true
-        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testCaseOnlyRenameLocal'
-      - name: UI policy and responsiveness checks
-        if: always()
-        run: swift test -Xswiftc -warnings-as-errors --filter 'MacSyncUIPreviewTests/testRollbackConfirmationRequiresExplicitApproval|MacSyncUIPreviewTests/testAuditResponsiveUnderSyntheticLoad|V0191MaintenanceTests/testV0192PromptDeadlineIsFailClosedAndSingleUse'
-  smb-checklist:
-    runs-on: macos-15
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Prepare pinned Rclone helper
-        run: |
-          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
-          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
-      - name: Install disposable Samba
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install samba
-      - name: Mount genuine SMB filesystem
-        run: bash scripts/ci/prepare-local-samba.sh
-      - name: Real-size SMB copies, permissions, and exact case spelling
-        env:
-          MACSYNC_V0192_REQUIRE_SMB: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testRepresentativeSizeTransfersSMB|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries'
-      - name: Case-only spelling diagnostic on SMB (known deferred feature)
-        if: always()
-        continue-on-error: true
-        env:
-          MACSYNC_V0192_REQUIRE_SMB: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testCaseOnlyRenameSMB'
-      - name: Cleanup disposable share
-        if: always()
-        run: bash scripts/ci/cleanup-local-samba.sh
-  candidate-regression:
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Full regression with selective startup policy enabled
+      - name: Verify new schema and migration inside outer transaction
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testObservationSequenceMigrationSharesOuterTransaction|ChecklistCompletionTests/testEmptyDirectoryAndGrowingShrinkingOverwrite'
+      - name: Verify real monitor startup migration
         env:
           MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
-        run: swift test -Xswiftc -warnings-as-errors --skip 'ChecklistCompletionTests/testCaseOnlyRenameLocal|ChecklistCompletionTests/testCaseOnlyRenameSMB'
-  baseline-regression:
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testSelectiveRuntimeMigrationPreservesExistingQueue|SelectiveNameExceptionTests/testSelectiveMigrationUnknownOfflineRenameFailsClosed'
+  selective-targeted:
+    needs: sqlite-preflight
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Default policy regression (case-only diagnostics separate)
-        run: swift test -Xswiftc -warnings-as-errors --skip 'ChecklistCompletionTests/testCaseOnlyRenameLocal|ChecklistCompletionTests/testCaseOnlyRenameSMB'
+      - name: Selective name protections and interrupted rename
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy'
+      - name: Previously failing ordinary inventory and mirror scenarios
+        if: always()
+        env:
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'LocalInventoryTests|MirrorDeletionTests|WorkloadValidationTests|MountedFolderCopyTests|AutomaticCopyRecoveryScenarioTests|IncompatibleNamesTests'
+  policy-isolation:
+    needs: sqlite-preflight
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Explicit legacy-policy isolation and rectification
+        env:
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SourceNameLineageAuditTests|SourceNameLineageIntegratedLayoutTests|SourceNameLineageInventoryTests|SourceNameLineageQueueTests|SourceNameLineageTransferTests|NameRectificationTests|RepeatableNameRectificationTests'

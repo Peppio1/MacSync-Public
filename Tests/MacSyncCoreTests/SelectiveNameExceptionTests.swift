@@ -50,6 +50,45 @@ final class SelectiveNameExceptionTests:XCTestCase {
     }
 
 
+    // Test both transaction ownership and an additive migration of a
+    // populated pre-column schema. A rolled-back migration must leave the
+    // old exception and queue intact; a committed one may not invent proof.
+    func testObservationSequenceMigrationSharesOuterTransaction()throws {
+        try lab { source,_,path,inventory,journal in
+            let original=source.appendingPathComponent("phone")
+            let invalid=source.appendingPathComponent("phone.")
+            try FileManager.default.moveItem(at:original,to:invalid)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            let pending=try journal.pending()
+            let count=try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;")
+            XCTAssertGreaterThan(count,0)
+            var handle:OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path,&handle),SQLITE_OK)
+            let db=try XCTUnwrap(handle)
+            defer { sqlite3_close(db) }
+            func execute(_ sql:String)throws {
+                guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else {
+                    throw JournalError.database(String(cString:sqlite3_errmsg(db)))
+                }
+            }
+            try execute("ALTER TABLE selective_name_exception DROP COLUMN observed_sequence;")
+            try execute("BEGIN IMMEDIATE;")
+            try SelectiveNameExceptionStore.install(db)
+            XCTAssertEqual(sqlite3_get_autocommit(db),0)
+            try execute("ROLLBACK;")
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM pragma_table_info('selective_name_exception') WHERE name='observed_sequence';"),0)
+            try execute("BEGIN IMMEDIATE;")
+            try SelectiveNameExceptionStore.install(db)
+            try SelectiveNameExceptionStore.install(db)
+            XCTAssertEqual(sqlite3_get_autocommit(db),0)
+            try execute("COMMIT;")
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;"),count)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE observed_sequence IS NULL;"),count)
+            XCTAssertEqual(try journal.pending(),pending)
+            XCTAssertTrue(try journal.selectiveNameExceptionsInstalled())
+        }
+    }
+
     // Exercise activation on an ordinary pre-candidate database, not just
     // a freshly created selective fixture. Use the genuine monitor startup.
     func testSelectiveRuntimeMigrationPreservesExistingQueue()throws {
