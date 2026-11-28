@@ -136,8 +136,10 @@ public enum LocalScanner {
             .fileSizeKey, .contentModificationDateKey
         ]
         var found: [TrackedItem] = []
+        let prefix = root.path + "/"
+        let prefixLength = prefix.count
 
-        func record(_ file: URL) throws -> String {
+        func record(_ file: URL, path: String) throws -> String {
             let kind: String
             let size: Int64
             let modified: Double
@@ -150,7 +152,7 @@ public enum LocalScanner {
                 // URL resource metadata and then stat'ing the same file again.
                 var actual = stat()
                 let tick=measurePOSIXMetadata ? ProcessInfo.processInfo.systemUptime : 0
-                let status=file.path.withCString { lstat($0,&actual) }
+                let status=path.withCString { lstat($0,&actual) }
                 let code=errno
                 if measurePOSIXMetadata { metadataTiming.observe(ProcessInfo.processInfo.systemUptime-tick) }
                 guard status == 0 else {
@@ -160,7 +162,7 @@ public enum LocalScanner {
                 case mode_t(S_IFLNK): kind = "symlink"
                 case mode_t(S_IFDIR): kind = "directory"
                 case mode_t(S_IFREG): kind = "file"
-                default: throw JournalError.database("Unsupported filesystem object: " + file.path)
+                default: throw JournalError.database("Unsupported filesystem object: " + path)
                 }
                 size = Int64(actual.st_size)
                 modified = Double(actual.st_mtimespec.tv_sec) + Double(actual.st_mtimespec.tv_nsec)/1_000_000_000
@@ -176,7 +178,7 @@ public enum LocalScanner {
                 if metadata.isSymbolicLink == true { kind = "symlink" }
                 else if metadata.isDirectory == true { kind = "directory" }
                 else if metadata.isRegularFile == true { kind = "file" }
-                else { throw JournalError.database("Unsupported filesystem object: " + file.path) }
+                else { throw JournalError.database("Unsupported filesystem object: " + path) }
                 if kind == "file" && (metadata.fileSize == nil || metadata.contentModificationDate == nil) {
                     throw JournalError.database("Metadati non disponibili durante la verifica completa")
                 }
@@ -184,7 +186,7 @@ public enum LocalScanner {
                 modified = metadata.contentModificationDate?.timeIntervalSince1970 ?? 0
                 if kind == "file" {
                     var actual = stat()
-                    guard file.path.withCString({ lstat($0,&actual) }) == 0,
+                    guard path.withCString({ lstat($0,&actual) }) == 0,
                           actual.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
                           Int64(actual.st_size) == size else {
                         throw JournalError.database("File changed during inventory scan")
@@ -196,7 +198,7 @@ public enum LocalScanner {
                     // This additional stat is local, not SMB. It avoids remote
                     // directory re-reads when the audit later recognizes it.
                     var actual = stat()
-                    guard file.path.withCString({ lstat($0,&actual) }) == 0,
+                    guard path.withCString({ lstat($0,&actual) }) == 0,
                           actual.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
                         throw JournalError.database("Directory changed during inventory scan")
                     }
@@ -204,12 +206,11 @@ public enum LocalScanner {
                     if collectSourceLineageIdentity { sourceIdentity = SourceNameLineage.Identity(stat: actual) }
                 }
             }
-            let prefix = root.path + "/"
             // macOS can surface the same path via /var and /private/var.
             // Resolve parent aliases, but do not dereference a symlink leaf.
             let effectivePath: String
-            if file.path.hasPrefix(prefix) {
-                effectivePath = file.path
+            if path.hasPrefix(prefix) {
+                effectivePath = path
             } else {
                 effectivePath = file.deletingLastPathComponent()
                     .resolvingSymlinksInPath()
@@ -218,7 +219,7 @@ public enum LocalScanner {
             guard effectivePath.hasPrefix(prefix) else {
                 throw JournalError.database("Unexpected path outside root")
             }
-            let relative = String(effectivePath.dropFirst(prefix.count))
+            let relative = String(effectivePath.dropFirst(prefixLength))
             var item = TrackedItem(
                 relativePath: relative, kind: kind, size: size,
                 modifiedAt: modified, changeStamp: changeStamp,
@@ -230,13 +231,13 @@ public enum LocalScanner {
             return kind
         }
 
-        func visit(_ url:URL) {
-            let prefix = root.path + "/"
-            onVisit(url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : "[radice]")
+        func visit(_ path:String) {
+            onVisit(path.hasPrefix(prefix) ? String(path.dropFirst(prefixLength)) : "[radice]")
         }
         if target != root {
-            visit(target)
-            let kind = try record(target)
+            let path = target.path
+            visit(path)
+            let kind = try record(target, path: path)
             if kind != "directory" {
                 try assertRootUnchanged()
                 return found
@@ -256,13 +257,14 @@ public enum LocalScanner {
             }
         )
         guard let enumerator else {
-            if let url = enumerationErrorURL { visit(url) }
+            if let url = enumerationErrorURL { visit(url.path) }
             if let enumerationError { throw enumerationError }
             throw JournalError.database("Cannot enumerate source directory")
         }
         while enumerationError == nil && shouldContinue() {
             guard let file = enumerator.nextObject() as? URL else { break }
-            visit(file)
+            let path = file.path
+            visit(path)
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             if (excludeManaged && file.lastPathComponent.lowercased().hasPrefix(".macsync-")) ||
                 FileExclusionPolicy.excludes(file.lastPathComponent,enabled:ignoreDSStore) {
@@ -272,7 +274,7 @@ public enum LocalScanner {
                 continue
             }
             do {
-                let kind = try record(file)
+                let kind = try record(file, path: path)
                 // DirectoryEnumerator already treats ordinary files as
                 // leaves. Calling skipDescendants() after a REGULAR FILE can
                 // inadvertently suppress the next nested directory on macOS.
@@ -285,7 +287,7 @@ public enum LocalScanner {
         }
         guard shouldContinue() else { throw SeedVerificationError.cancelled }
         if let enumerationError {
-            if let url = enumerationErrorURL { visit(url) }
+            if let url = enumerationErrorURL { visit(url.path) }
             throw enumerationError
         }
         try assertRootUnchanged()

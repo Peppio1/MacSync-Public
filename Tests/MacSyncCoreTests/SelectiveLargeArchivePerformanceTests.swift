@@ -76,7 +76,10 @@ final class SelectiveLargeArchivePerformanceTests:XCTestCase {
         candidate.experimentalLineageQueueProtection=false
         candidate.experimentalSelectiveNameExceptions=true
         jd.experimentalSourceNameLineage=false
-        for (label,inventory,journal) in [("A",baseline,ja),("D",candidate,jd)] {
+        let reverse = ProcessInfo.processInfo.environment["MACSYNC_SELECTIVE_REVERSE"] == "1"
+        print("SELECTIVE_LARGE_ORDER reverse=\(reverse)")
+        let initialOrder = [("A",baseline,ja),("D",candidate,jd)]
+        for (label,inventory,journal) in (reverse ? Array(initialOrder.reversed()) : initialOrder) {
             let result=try measured("\(label)_initial") {
                 try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
             }
@@ -96,12 +99,11 @@ final class SelectiveLargeArchivePerformanceTests:XCTestCase {
             XCTAssertEqual(report.queuedRepairs,0)
             print("SELECTIVE_LARGE_AUDIT phase=\(label) entries=\(report.findings.count) report_seconds=\(report.seconds) source_scan=\(report.sourceMetrics?.scanSeconds ?? -1) target_scan=\(report.destinationMetrics?.scanSeconds ?? -1) compare=\(report.comparisonSeconds ?? -1) hash_calculations=\(report.hashCalculations ?? -1) listing_reads=\(report.directoryListingReads ?? -1) content_bytes=\(report.bytesRead)")
         }
-        try audit("A_quick_first",aa,mode:.quick)
-        try audit("D_quick_first",ad,mode:.quick)
-        try audit("D_quick_repeat",ad,mode:.quick)
-        try audit("A_quick_repeat",aa,mode:.quick)
-        try audit("A_intelligent",aa,mode:.intelligent)
-        try audit("D_intelligent",ad,mode:.intelligent)
+        let auditOrder = [("A",aa),("D",ad)]
+        let first = reverse ? Array(auditOrder.reversed()) : auditOrder
+        for (label,engine) in first { try audit("\(label)_quick_first",engine,mode:.quick) }
+        for (label,engine) in first.reversed() { try audit("\(label)_quick_repeat",engine,mode:.quick) }
+        for (label,engine) in first { try audit("\(label)_intelligent",engine,mode:.intelligent) }
         XCTAssertTrue(try ja.pending().isEmpty)
         XCTAssertTrue(try jd.pending().isEmpty)
         // 40 changed folders, 9 modified files each. No remote content reads.

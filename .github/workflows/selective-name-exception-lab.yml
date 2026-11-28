@@ -63,15 +63,16 @@ jobs:
         if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   large-finalist:
-    needs: verify
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Compare baseline and selective on 200002 entries
+      - name: Compare baseline and selective on 200002 entries in both orders
         env:
           MACSYNC_SELECTIVE_LARGE: '1'
           MACSYNC_LINEAGE_PROFILE: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveLargeArchivePerformanceTests
+        run: |
+          MACSYNC_SELECTIVE_REVERSE=0 swift test -Xswiftc -warnings-as-errors --filter SelectiveLargeArchivePerformanceTests
+          MACSYNC_SELECTIVE_REVERSE=1 swift test -Xswiftc -warnings-as-errors --filter SelectiveLargeArchivePerformanceTests
