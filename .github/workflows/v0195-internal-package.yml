@@ -130,15 +130,13 @@ jobs:
           codesign --verify --strict --all-architectures "$unpacked/Contents/Helpers/rclone"
           "$unpacked/Contents/Helpers/rclone" version | grep -F "rclone v1.76.0"
           (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
-      - name: Create graphical DMG and verify mounted contents
-        run: bash Packaging/build-dmg.sh dist/MacSync.app "$RUNNER_TEMP/macsync-branding" dist "$RUNNER_TEMP/macsync-packaging/bin/python"
+      # DMG already passed at 02655d1; only the ZIP is needed for this retry.
       - name: Build debug test bundle required by isolated Sparkle recovery laboratory
         run: swift build --build-tests -Xswiftc -warnings-as-errors
-      - name: Verify real signed v0.19.4 predecessor against the internal candidate
-        env:
-          MACSYNC_V0195_ROLLBACK_LAB: '1'
-          MACSYNC_SELECTIVE_SIGNED_ROLLBACK: '1'
-        run: swift test --skip-build --filter 'SignedRollbackIntegrationTests|SignedUpdatePolicyTests|ApplicationRollbackTests'
+      # Published predecessor rollback already passed at 02655d1; this
+      # retry changes only the isolated Sparkle laboratory and its test.
+      - name: Check laboratory script syntax
+        run: bash -n Packaging/test-sparkle-install-lab.sh
       - name: Validate Sparkle 2.10.0 update rollback and reupdate with disposable signing keys
         env:
           MACSYNC_RECOVERY_LAB_PREVIOUS: '0.19.4'

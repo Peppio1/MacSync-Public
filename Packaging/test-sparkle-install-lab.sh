@@ -67,10 +67,12 @@ previous_build="${MACSYNC_RECOVERY_LAB_PREVIOUS_BUILD:-183}"
 candidate_build="${MACSYNC_RECOVERY_LAB_CANDIDATE_BUILD:-184}"
 export MACSYNC_RECOVERY_LAB_PREVIOUS="$previous_version"
 export MACSYNC_RECOVERY_LAB_CANDIDATE="$candidate_version"
+export MACSYNC_RECOVERY_LAB_CANDIDATE_BUILD="$candidate_build"
 make_fixture() {
   app="$1"; version="$2"; build="$3"; feedname="$4"
   stage="prepare fixture $version"
   echo "LAB: preparing fixture $version"
+  test ! -e "$app" && test ! -L "$app"
   ditto "$root/base/MacSync.app" "$app"
   info="$app/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set CFBundleIdentifier $labid" "$info"
@@ -136,6 +138,9 @@ phase rollback reupgrade-prepare
 install_valid
 phase rollback reupgrade-finish
 # An additional independent successful installation exercises the normal path.
+# Preserve the reupgraded fixture instead of merging new files into it.
+mkdir "$root/completed-reupgrade"
+mv "$root/target/MacSync.app" "$root/completed-reupgrade/MacSync.app"
 make_fixture "$root/target/MacSync.app" "$previous_version" "$previous_build" appcast.xml
 phase success prepare
 install_valid

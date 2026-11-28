@@ -5,6 +5,9 @@
 #import <Sparkle/Sparkle.h>
 
 @interface LabDriver : NSObject <SPUUserDriver, SPUUpdaterDelegate>
+@property(nonatomic, copy) NSString *expectedVersion;
+@property(nonatomic, copy) NSString *expectedBuild;
+@property(nonatomic, copy) NSURL *expectedArchiveURL;
 @end
 
 @implementation LabDriver
@@ -54,11 +57,15 @@
 }
 - (void)dismissUpdateInstallation {}
 - (BOOL)updater:(SPUUpdater *)updater shouldProceedWithUpdate:(SUAppcastItem *)item updateCheck:(SPUUpdateCheck)check error:(NSError **)error {
-    // Fail closed: only the exact lab version and locally served archive.
+    // Fail closed: only the expected version/build and exact URL of
+    // this ephemeral server, including its port. Never accept live assets.
     NSURL *url = item.fileURL;
-    if ([item.displayVersionString isEqualToString:@"0.18.4"] &&
-        [url.scheme isEqualToString:@"http"] && [url.host isEqualToString:@"127.0.0.1"] &&
-        [url.path isEqualToString:@"/update.zip"]) return YES;
+    if ([item.displayVersionString isEqualToString:self.expectedVersion] &&
+        [item.versionString isEqualToString:self.expectedBuild] &&
+        [url.absoluteString isEqualToString:self.expectedArchiveURL.absoluteString]) return YES;
+    fprintf(stderr, "LAB: rejected asset version=%s build=%s expected=%s/%s\n",
+            item.displayVersionString.UTF8String ?: "(nil)", item.versionString.UTF8String ?: "(nil)",
+            self.expectedVersion.UTF8String, self.expectedBuild.UTF8String);
     if (error != NULL) *error = [NSError errorWithDomain:@"MacSync.CI" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Unexpected laboratory asset"}];
     return NO;
 }
@@ -84,8 +91,18 @@ int main(int argc, const char **argv) {
         if (!bundle || ![bundle.bundleIdentifier hasPrefix:@"org.macsync.ci.install-lab"]) return 3;
         NSString *feed = [bundle objectForInfoDictionaryKey:@"SUFeedURL"];
         NSURL *url = [NSURL URLWithString:feed];
-        if (![url.scheme isEqualToString:@"http"] || ![url.host isEqualToString:@"127.0.0.1"]) return 4;
+        if (![url.scheme isEqualToString:@"http"] || ![url.host isEqualToString:@"127.0.0.1"] ||
+            url.port == nil || ![url.path isEqualToString:@"/appcast.xml"] ||
+            url.user != nil || url.password != nil || url.query != nil || url.fragment != nil) return 4;
+        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
+        NSString *version = env[@"MACSYNC_RECOVERY_LAB_CANDIDATE"] ?: @"0.18.4";
+        NSString *build = env[@"MACSYNC_RECOVERY_LAB_CANDIDATE_BUILD"] ?: @"184";
+        if (!(([version isEqualToString:@"0.18.4"] && [build isEqualToString:@"184"]) ||
+              ([version isEqualToString:@"0.19.5"] && [build isEqualToString:@"203"]))) return 7;
         LabDriver *driver = [LabDriver new];
+        driver.expectedVersion = version;
+        driver.expectedBuild = build;
+        driver.expectedArchiveURL = [[url URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"update.zip"];
         SPUUpdater *updater = [[SPUUpdater alloc] initWithHostBundle:bundle applicationBundle:bundle userDriver:driver delegate:driver];
         NSError *error = nil;
         if (![updater startUpdater:&error]) {

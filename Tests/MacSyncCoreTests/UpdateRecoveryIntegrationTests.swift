@@ -91,7 +91,7 @@ final class UpdateRecoveryIntegrationTests: XCTestCase {
                 XCTAssertNil(try coordinator.recover(from: pending.snapshot, isStopped: { true }, confirm: { _ in false }))
                 try ApplicationRollback.validateBundle(app, version: candidateVersion, identifier: "org.macsync.ci.install-lab", publicKey: key)
                 let preserved = try XCTUnwrap(coordinator.recover(from: pending.snapshot, isStopped: { true }, confirm: { _ in true }))
-                try ApplicationRollback.validateBundle(preserved.appendingPathComponent("MacSync.app"), version: "0.18.4",
+                try ApplicationRollback.validateBundle(preserved.appendingPathComponent("MacSync.app"), version: candidateVersion,
                                                         identifier: "org.macsync.ci.install-lab", publicKey: key)
                 try ApplicationRollback.validateBundle(app, version: previousVersion, identifier: "org.macsync.ci.install-lab", publicKey: key)
                 XCTAssertTrue(fm.fileExists(atPath: marker.path))
