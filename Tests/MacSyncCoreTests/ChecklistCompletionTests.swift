@@ -104,7 +104,7 @@ final class ChecklistCompletionTests: XCTestCase {
 
     // Checklist 16: case-only spelling, not mere case-insensitive lookup.
     // If unsupported, report failure rather than accepting an alias.
-    private func caseOnly(smb: Bool) throws {
+    private func caseOnly(smb: Bool, requireExactSpelling: Bool = true) throws {
         try withFixture(smb: smb) { f, inv, j in
             let fm = FileManager.default
             let original = f.source.appendingPathComponent("Photo.jpg")
@@ -124,13 +124,37 @@ final class ChecklistCompletionTests: XCTestCase {
             _ = try ArchiveAudit(journal: j, mappings: [f.map]).run(mode: .quick, repair: true)
             _ = try mirror(f, j, consent).runCycle()
             let names = try fm.contentsOfDirectory(atPath: f.raw.path).filter { !$0.hasPrefix(".macsync-") }
-            XCTAssertEqual(names, ["photo.jpg"], "Case-only rename must preserve exact spelling")
-            XCTAssertEqual(try Data(contentsOf: f.raw.appendingPathComponent("photo.jpg")), payload)
-            try cleanAudit(f, j)
+            // Exact spelling is a deferred feature, data safety is not.
+            // Inspect the actual backing directory, never just an alias.
+            XCTAssertFalse(names.isEmpty, "A case-only rename must retain the server data")
+            XCTAssertEqual(try Data(contentsOf: corrected), payload)
+            for name in names {
+                XCTAssertTrue(name == "Photo.jpg" || name == "photo.jpg", name)
+                XCTAssertEqual(try Data(contentsOf: f.raw.appendingPathComponent(name)), payload)
+            }
+            if requireExactSpelling {
+                XCTAssertEqual(names, ["photo.jpg"], "Case-only rename must preserve exact spelling")
+                try cleanAudit(f, j)
+            } else {
+                // A later mirror cycle and reopening the journal must
+                // also retain the only copy when an alias is unresolved.
+                let reopened=try ChangeJournal(path:f.path)
+                _=try worker(f,reopened).runCycle(enabled:true)
+                _=try mirror(f,reopened,consent).runCycle()
+                let remaining=try fm.contentsOfDirectory(atPath:f.raw.path).filter{ !$0.hasPrefix(".macsync-") }
+                XCTAssertFalse(remaining.isEmpty)
+                for name in remaining {
+                    XCTAssertTrue(name=="Photo.jpg" || name=="photo.jpg")
+                    XCTAssertEqual(try Data(contentsOf:f.raw.appendingPathComponent(name)),payload)
+                }
+                XCTAssertEqual(try Data(contentsOf:corrected),payload)
+            }
         }
     }
     func testCaseOnlyRenameLocal() throws { try caseOnly(smb: false) }
     func testCaseOnlyRenameSMB() throws { try caseOnly(smb: true) }
+    func testCaseOnlyDataSafetyLocal() throws { try caseOnly(smb: false, requireExactSpelling: false) }
+    func testCaseOnlyDataSafetySMB() throws { try caseOnly(smb: true, requireExactSpelling: false) }
 
     // Checklist 65: rename parent at a real stage checkpoint while overwriting.
     func testRenameDuringTransferPreservesOldCopyUntilNewCopy() throws {

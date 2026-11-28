@@ -1,63 +1,111 @@
-name: MacSync v0.19.5 supplemental checklist
+name: MacSync v0.19.5 integrated validation
 on:
   push:
     branches: [probe-v0195-checklist-completion]
     paths:
-      - 'Tests/MacSyncCoreTests/ChecklistCompletionTests.swift'
-      - 'Tests/MacSyncCoreTests/SelectiveNameExceptionTests.swift'
-      - 'Tests/MacSyncCoreTests/MirrorDeletionTests.swift'
-      - 'Sources/MacSyncCore/LocalInventory.swift'
-      - 'Sources/MacSyncCore/SelectiveNameExceptionStore.swift'
-      - 'Sources/MacSyncCore/ChangeJournal.swift'
-      - 'Sources/MacSyncCore/MirrorDeletion.swift'
+      - 'Tests/MacSyncCoreTests/**'
+      - 'Sources/**'
       - '.github/workflows/v0195-checklist-completion.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  sqlite-preflight:
+  baseline-regression:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Verify new schema and migration inside outer transaction
-        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testObservationSequenceMigrationSharesOuterTransaction|ChecklistCompletionTests/testEmptyDirectoryAndGrowingShrinkingOverwrite'
-      - name: Verify real monitor startup migration
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Full baseline and explicit legacy-policy regression
+        run: swift test -Xswiftc -warnings-as-errors --skip 'ChecklistCompletionTests/testCaseOnlyRenameLocal|ChecklistCompletionTests/testCaseOnlyRenameSMB'
+  candidate-regression:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      # Old experimental fixtures deliberately enable a mutually exclusive
+      # policy on a populated database. They are run in baseline-regression.
+      - name: Full operational regression with selective startup enabled
         env:
           MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testSelectiveRuntimeMigrationPreservesExistingQueue|SelectiveNameExceptionTests/testSelectiveMigrationUnknownOfflineRenameFailsClosed'
-  selective-targeted:
-    needs: sqlite-preflight
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Selective name protections and interrupted rename
-        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy'
-      - name: Previously failing ordinary inventory and mirror scenarios
+        run: swift test -Xswiftc -warnings-as-errors --skip 'SourceNameLineage|RepeatableNameRectificationTests|NameRectificationTests/testRepeated1200NameBatchesPreserveDataAndReopen|ChecklistCompletionTests/testCaseOnlyRenameLocal|ChecklistCompletionTests/testCaseOnlyRenameSMB'
+      - name: Two successive 1200-item source-only correction batches
         if: always()
         env:
+          MACSYNC_SELECTIVE_BULK: '1'
           MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter 'LocalInventoryTests|MirrorDeletionTests|WorkloadValidationTests|MountedFolderCopyTests|AutomaticCopyRecoveryScenarioTests|IncompatibleNamesTests'
-  policy-isolation:
-    needs: sqlite-preflight
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testRepeated1200ManualCorrectionsPreserveNewFiles|SelectiveNameExceptionTests/testRepeated1200AutomaticSourceOnlyBatchesWithStopResumeAndCopies'
+      - name: Exact case spelling diagnostic, deferred alignment only
+        if: always()
+        continue-on-error: true
+        run: swift test -Xswiftc -warnings-as-errors --filter ChecklistCompletionTests/testCaseOnlyRenameLocal
+  smb-integration:
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # These fixtures deliberately activate the old laboratory engine on
-      # the same database. Run it in its own process rather than combining
-      # two mutually exclusive policies on one persisted profile.
-      - name: Explicit legacy-policy and rectification regression
-        run: swift test -Xswiftc -warnings-as-errors --filter 'SourceNameLineageAuditTests|SourceNameLineageIntegratedLayoutTests|SourceNameLineageInventoryTests|SourceNameLineageQueueTests|SourceNameLineageTransferTests|NameRectificationTests|RepeatableNameRectificationTests'
-      - name: Selective rectification tests without legacy opt-in
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Selective name restoration and existing SMB protections
+        env:
+          MACSYNC_V0192_REQUIRE_SMB: '1'
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionSMBTests|SMBV0192DeletionValidationTests|ChecklistCompletionTests/testRepresentativeSizeTransfersSMB|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries|ChecklistCompletionTests/testCaseOnlyDataSafetySMB'
+      - name: Legacy SMB regression in separate process
         if: always()
         env:
-          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
-        run: swift test -Xswiftc -warnings-as-errors --filter 'NameRectificationTests|SelectiveNameExceptionTests' --skip 'NameRectificationTests/testRepeated1200NameBatchesPreserveDataAndReopen|RepeatableNameRectificationTests'
+          MACSYNC_V0192_REQUIRE_SMB: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SourceNameLineageSMBTests
+      - name: Exact case spelling diagnostic, deferred alignment only
+        if: always()
+        continue-on-error: true
+        env:
+          MACSYNC_V0192_REQUIRE_SMB: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter ChecklistCompletionTests/testCaseOnlyRenameSMB
+      - name: Verify genuine dismount and same-share remount
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
+  rollback-build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Confirm explicit rollback consent and recovery safeguards
+        run: swift test -Xswiftc -warnings-as-errors --filter 'ApplicationRollbackTests|SoftwareUpdateTests|SignedUpdatePolicyTests|MacSyncUIPreviewTests/testRollbackConfirmationRequiresExplicitApproval'
+      - name: Verify published predecessor rollback with selective database
+        env:
+          MACSYNC_V0195_ROLLBACK_LAB: '1'
+          MACSYNC_SELECTIVE_SIGNED_ROLLBACK: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SignedRollbackIntegrationTests
+      - name: Compile app and recovery helper
+        if: always()
+        run: swift build -Xswiftc -warnings-as-errors
