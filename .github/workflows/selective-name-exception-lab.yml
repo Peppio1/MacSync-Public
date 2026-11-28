@@ -62,3 +62,16 @@ jobs:
       - name: Cleanup disposable share
         if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
+  large-finalist:
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compare baseline and selective on 200002 entries
+        env:
+          MACSYNC_SELECTIVE_LARGE: '1'
+          MACSYNC_LINEAGE_PROFILE: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveLargeArchivePerformanceTests

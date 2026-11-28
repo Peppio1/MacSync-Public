@@ -259,6 +259,45 @@ final class SelectiveNameExceptionTests:XCTestCase {
         }
     }
 
+    func testCompatibleMoveNewFirstAndCombinedRequireVerifiedPublication()throws {
+        for combined in [false,true] {
+            try lab { source,target,path,inventory,journal in
+                let original=source.appendingPathComponent("phone"),corrected=source.appendingPathComponent("corrected")
+                let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+                try FileManager.default.moveItem(at:original,to:corrected)
+                if combined {
+                    _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+                } else {
+                    _=try inventory.reconcile(rootID:"photos",root:source,subtree:corrected,eventID:1)
+                    _=try inventory.reconcile(rootID:"photos",root:source,subtree:original,eventID:2)
+                }
+                let pending=try journal.pending(limit:100)
+                let old=pending.filter{$0.kind == .delete},fresh=pending.filter{$0.kind == .upsert}
+                XCTAssertEqual(old.count,10)
+                XCTAssertEqual(fresh.count,10)
+                XCTAssertLessThan(try XCTUnwrap(fresh.map(\.id).max()),try XCTUnwrap(old.map(\.id).min()))
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_move_floor;"),1)
+                for job in old { XCTAssertFalse(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+                _=try ArchiveAudit(journal:journal,mappings:[map]).run(mode:.quick,repair:true)
+                for job in old { XCTAssertFalse(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+                let worker=try MountedFolderCopyWorker(journal:journal,log:SyncActivityLog(path:path),mappings:[map],minimumStableAge:0)
+                let result=try worker.runCycle(enabled:true)
+                XCTAssertEqual(result.copied,10)
+                XCTAssertEqual(result.failed,0)
+                for job in old { XCTAssertFalse(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+                let report=try ArchiveAudit(journal:journal,mappings:[map]).run(mode:.quick,repair:true)
+                XCTAssertEqual(report.bytesRead,0)
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;"),0)
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_move_floor;"),0)
+                for job in old { XCTAssertTrue(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+                for k in 0..<8 {
+                    XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-\(k).jpg")),Data([UInt8(k)]))
+                    XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("corrected/sub/photo-\(k).jpg")),Data([UInt8(k)]))
+                }
+            }
+        }
+    }
+
     func testDifferentValidNameRequiresCompletedNewCopiesAndAuditBeforeOldDelete()throws {
         try lab { source,target,path,inventory,journal in
             let fm=FileManager.default
@@ -432,6 +471,57 @@ final class SelectiveNameExceptionTests:XCTestCase {
             try eventually("SELECT COUNT(*) FROM selective_name_exception WHERE original_path='phone' AND state='returned';",1)
             XCTAssertTrue(monitor.safetyGate.isReady)
             XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+        }
+    }
+
+    func testMonitorStopsAndRestartsAfterOfflineCorrection()throws {
+        try lab { source,target,path,_,_ in
+            let ready=expectation(description:"Initial monitor ready")
+            ready.assertForOverFulfill=false
+            let first=LocalMonitorService { update in
+                if update.monitoring { ready.fulfill() }
+            }
+            first.start(roots:[MonitorRoot(id:"photos",url:source)],databasePath:path)
+            wait(for:[ready],timeout:15)
+            XCTAssertTrue(first.safetyGate.isReady)
+            Thread.sleep(forTimeInterval:0.3)
+            let original=source.appendingPathComponent("phone"),bad=source.appendingPathComponent("phone.")
+            try FileManager.default.moveItem(at:original,to:bad)
+            let deadline=Date().addingTimeInterval(15)
+            while Date()<deadline {
+                if (try? scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE current_path='phone.';"))==1 { break }
+                Thread.sleep(forTimeInterval:0.1)
+            }
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE current_path='phone.';"),1)
+            XCTAssertGreaterThan(try scalar(path,"SELECT COUNT(*) FROM selective_name_guard;"),0)
+            first.stop()
+            let stopped=expectation(description:"Initial monitor stopped")
+            first.afterStopped{stopped.fulfill()}
+            wait(for:[stopped],timeout:12)
+            XCTAssertFalse(first.safetyGate.isReady)
+            try FileManager.default.moveItem(at:bad,to:original)
+            // No monitor or event callbacks while this correction happens.
+            let restarted=expectation(description:"Reopened monitor ready")
+            restarted.assertForOverFulfill=false
+            let second=LocalMonitorService { update in
+                if update.monitoring { restarted.fulfill() }
+            }
+            second.start(roots:[MonitorRoot(id:"photos",url:source)],databasePath:path)
+            defer {
+                second.stop()
+                let done=expectation(description:"Reopened monitor stopped")
+                second.afterStopped{done.fulfill()}
+                wait(for:[done],timeout:12)
+            }
+            wait(for:[restarted],timeout:15)
+            XCTAssertTrue(second.safetyGate.isReady)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='phone';"),1)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='phone' AND state='returned';"),1)
+            let reopened=try ChangeJournal(path:path)
+            XCTAssertFalse(try reopened.pending(limit:100).contains{$0.relativePath.hasPrefix("phone.")})
+            XCTAssertTrue(try reopened.pending(limit:100).contains{$0.relativePath=="phone/sub/photo-0.jpg" && $0.kind == .upsert})
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+            print("SELECTIVE_MONITOR_RESTART offline_correction_recovered=true")
         }
     }
 

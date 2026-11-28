@@ -110,6 +110,11 @@ enum SelectiveNameExceptionStore {
                 delete_job INTEGER UNIQUE,restore_job INTEGER UNIQUE,
                 PRIMARY KEY(exception_id,path)
             ) WITHOUT ROWID;
+            -- Captured only with the clean-root certificate and exact
+            -- detached rows, before any jobs for this exception are queued.
+            CREATE TABLE IF NOT EXISTS selective_move_floor(
+                exception_id INTEGER PRIMARY KEY,sequence INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS selective_remount_hold(
                 exception_id INTEGER PRIMARY KEY
             );
@@ -188,6 +193,19 @@ enum SelectiveNameExceptionStore {
         guard sqlite3_bind_int64(q,1,id)==SQLITE_OK else { throw fail(db) }
         try bind(root,2,q,db);try bind(source,3,q,db);try bind(target,4,q,db)
         guard sqlite3_step(q)==SQLITE_DONE else { throw fail(db) }
+        // The new spelling can be queued before the old DELETE in the same
+        // scan (or a new-first event). Both must be newer than the clean
+        // captured checkpoint, rather than ordered relative to each other.
+        let floor=try prepare(db,"""
+            INSERT OR IGNORE INTO selective_move_floor(exception_id,sequence)
+            SELECT ?1,b.sequence FROM selective_clean_baseline b
+            WHERE b.root_id=?2 AND b.source_binding=?3 AND b.target_binding=?4
+              AND EXISTS(SELECT 1 FROM selective_restore_proof p WHERE p.exception_id=?1);
+            """)
+        defer { sqlite3_finalize(floor) }
+        guard sqlite3_bind_int64(floor,1,id)==SQLITE_OK else { throw fail(db) }
+        try bind(root,2,floor,db);try bind(source,3,floor,db);try bind(target,4,floor,db)
+        guard sqlite3_step(floor)==SQLITE_DONE else { throw fail(db) }
     }
 
     static func markOriginalDelete(_ db:OpaquePointer,root:String,source:String,old:TrackedItem,job:Int64)throws {
@@ -731,7 +749,7 @@ enum SelectiveNameExceptionStore {
     /// BEFORE any old row is overwritten/deleted or delete job is inserted.
     static func observe(_ db:OpaquePointer,root:String,source:String,
                         before:[String:TrackedItem],rows:[TrackedItem],pristine:Bool,
-                        ignoreDSStore:Bool,shouldContinue:()->Bool)throws {
+                        ignoreDSStore:Bool,existingSeen:[String:TrackedItem]?=nil,shouldContinue:()->Bool)throws {
         guard sqlite3_get_autocommit(db)==0 else { throw SourceNameLineageStore.Failure.transactionRequired }
         let stamp=try prepare(db,"SELECT stamp FROM directory_bindings WHERE root_id=? AND role='target';")
         defer { sqlite3_finalize(stamp) }
@@ -740,7 +758,7 @@ enum SelectiveNameExceptionStore {
         guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw fail(db) }
         let target=rc==SQLITE_ROW ? try string(stamp,0):""
         let writer=try Writer(db,root:root,source:source,target:target)
-        let seen=Dictionary(uniqueKeysWithValues:rows.map{($0.relativePath,$0)})
+        let seen=existingSeen ?? Dictionary(uniqueKeysWithValues:rows.map{($0.relativePath,$0)})
         // Only changed/new objects and disappearances participate. The
         // initial scan needs to check incompatible paths, not publish history.
         var missing:[TrackedItem]=[]
@@ -942,7 +960,7 @@ enum SelectiveNameExceptionStore {
             guard absent,count>0 else { continue }
             // Remove ONLY this exception's veto. Normal mirror rules,
             // copy-first, current job validation and other guards still apply.
-            for table in ["selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+            for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
                 let column=table=="selective_name_exception" ? "id":"exception_id"
                 let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
                 defer { sqlite3_finalize(remove) }
@@ -1071,11 +1089,13 @@ enum SelectiveNameExceptionStore {
         let completed=try prepare(db,"""
             SELECT 1 FROM change_queue old
             WHERE old.id=?1 AND old.root_id=?2 AND old.relative_path=?3
+              AND old.id>COALESCE((SELECT sequence FROM selective_move_floor WHERE exception_id=?5),old.id-1)
               AND old.kind='delete' AND old.completed=0 AND old.origin='source_monitor'
               AND NOT EXISTS(SELECT 1 FROM mirror_attempts m WHERE m.job_id=old.id)
               AND NOT EXISTS(SELECT 1 FROM retired_delete_evidence r WHERE r.job_id=old.id)
               AND EXISTS(SELECT 1 FROM change_queue fresh
-                WHERE fresh.root_id=?2 AND fresh.relative_path=?4 AND fresh.id>old.id
+                WHERE fresh.root_id=?2 AND fresh.relative_path=?4
+                  AND fresh.id>COALESCE((SELECT sequence FROM selective_move_floor WHERE exception_id=?5),old.id)
                   AND fresh.kind='upsert' AND fresh.completed=1 AND fresh.origin='source_monitor'
                   AND NOT EXISTS(SELECT 1 FROM change_queue later WHERE later.root_id=fresh.root_id
                     AND later.relative_path=fresh.relative_path AND later.id>fresh.id));
@@ -1137,6 +1157,7 @@ enum SelectiveNameExceptionStore {
                     sqlite3_reset(completed);sqlite3_clear_bindings(completed)
                     guard sqlite3_bind_int64(completed,1,sqlite3_column_int64(captured,5))==SQLITE_OK else { throw fail(db) }
                     try bind(root,2,completed,db);try bind(old,3,completed,db);try bind(nextPath,4,completed,db)
+                    guard sqlite3_bind_int64(completed,5,id)==SQLITE_OK else { throw fail(db) }
                     let proof=sqlite3_step(completed)
                     guard proof==SQLITE_ROW || proof==SQLITE_DONE else { throw fail(db) }
                     if proof != SQLITE_ROW { safe=false }
@@ -1172,7 +1193,7 @@ enum SelectiveNameExceptionStore {
             }
             // Only release our veto; actual deletion remains governed by
             // Mirror, exact path/identity checks and authorization.
-            for table in ["selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+            for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
                 let column=table=="selective_name_exception" ? "id":"exception_id"
                 let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
                 defer { sqlite3_finalize(remove) }
@@ -1275,7 +1296,7 @@ enum SelectiveNameExceptionStore {
                 guard sqlite3_step(quarantine)==SQLITE_DONE else { throw fail(db) }
             }
             // Independent exceptions retain their own vetoes.
-            for table in ["selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+            for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
                 let column=table=="selective_name_exception" ? "id":"exception_id"
                 let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
                 defer { sqlite3_finalize(remove) }
@@ -1323,6 +1344,6 @@ enum SelectiveNameExceptionStore {
                    VALUES(1,'Rollback: eccezioni rinomina conservate nel backup; cancellazioni sospese per verifica.');
                 """)
         }
-        try exec(db,"DROP TRIGGER IF EXISTS selective_invalid_job_removed; DROP TABLE IF EXISTS selective_remount_hold; DROP TABLE IF EXISTS selective_smb_quarantine; DROP TABLE IF EXISTS selective_retired_invalid; DROP TABLE IF EXISTS selective_clean_baseline; DROP TABLE IF EXISTS selective_restore_proof; DROP TABLE IF EXISTS selective_invalid_upload; DROP TABLE selective_name_detached; DROP TABLE selective_name_guard; DROP TABLE selective_name_exception; DROP INDEX idx_selective_live_identity;")
+        try exec(db,"DROP TRIGGER IF EXISTS selective_invalid_job_removed; DROP TABLE IF EXISTS selective_move_floor; DROP TABLE IF EXISTS selective_remount_hold; DROP TABLE IF EXISTS selective_smb_quarantine; DROP TABLE IF EXISTS selective_retired_invalid; DROP TABLE IF EXISTS selective_clean_baseline; DROP TABLE IF EXISTS selective_restore_proof; DROP TABLE IF EXISTS selective_invalid_upload; DROP TABLE selective_name_detached; DROP TABLE selective_name_guard; DROP TABLE selective_name_exception; DROP INDEX idx_selective_live_identity;")
     }
 }

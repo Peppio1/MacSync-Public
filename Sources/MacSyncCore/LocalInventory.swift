@@ -627,7 +627,8 @@ public final class LocalInventory {
             if selective {
                 try timing.measure("selective_observe") {
                     try SelectiveNameExceptionStore.observe(layoutDB,root:rootID,source:binding,
-                        before:before,rows:rows,pristine:pristine,ignoreDSStore:ignoreDSStore,shouldContinue:shouldContinue)
+                        before:before,rows:rows,pristine:pristine,ignoreDSStore:ignoreDSStore,
+                        existingSeen:seen,shouldContinue:shouldContinue)
                 }
             }
             // A directory rename can be received as one parent reconciliation.
