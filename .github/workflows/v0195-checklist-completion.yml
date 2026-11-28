@@ -1,0 +1,59 @@
+name: MacSync v0.19.5 supplemental checklist
+on:
+  push:
+    branches: [probe-v0195-checklist-completion]
+    paths:
+      - 'Tests/MacSyncCoreTests/ChecklistCompletionTests.swift'
+      - '.github/workflows/v0195-checklist-completion.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-checklist:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Exact rename, overwrite sizes and concurrent transfer
+        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testEmptyDirectoryAndGrowingShrinkingOverwrite|ChecklistCompletionTests/testCaseOnlyRenameLocal|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy'
+      - name: UI policy and responsiveness checks
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'MacSyncUIPreviewTests/testRollbackConfirmationRequiresExplicitApproval|MacSyncUIPreviewTests/testAuditResponsiveUnderSyntheticLoad|V0191MaintenanceTests/testV0192PromptDeadlineIsFailClosedAndSingleUse'
+  smb-checklist:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Real-size SMB copies, permissions, and exact case spelling
+        env:
+          MACSYNC_V0192_REQUIRE_SMB: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'ChecklistCompletionTests/testCaseOnlyRenameSMB|ChecklistCompletionTests/testRepresentativeSizeTransfersSMB|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries'
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
+  candidate-regression:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Full regression with selective startup policy enabled
+        env:
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: swift test -Xswiftc -warnings-as-errors
