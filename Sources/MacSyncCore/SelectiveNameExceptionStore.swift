@@ -911,7 +911,7 @@ enum SelectiveNameExceptionStore {
     /// No alias, replacement, independent descendant move, unknown identity
     /// or unresolved publication can count as proof of absence.
     static func resolveSimpleDisappearances(_ db:OpaquePointer,root:String,rows:[TrackedItem],
-                                           verifiedTarget:String?=nil,shouldContinue:()->Bool)throws {
+                                           verifiedTarget:String?=nil,onlyOriginalPaths:Set<String>?=nil,shouldContinue:()->Bool)throws {
         guard try installed(db) else { return }
         guard sqlite3_get_autocommit(db)==0 else { throw SourceNameLineageStore.Failure.transactionRequired }
         try installRestorationProof(db)
@@ -943,7 +943,9 @@ enum SelectiveNameExceptionStore {
         while rc==SQLITE_ROW {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             let path=try string(q,1)
-            if WindowsPathSafety.validRelativePath(path) { candidates.append((sqlite3_column_int64(q,0),path)) }
+            if WindowsPathSafety.validRelativePath(path),onlyOriginalPaths?.contains(path) != false {
+                candidates.append((sqlite3_column_int64(q,0),path))
+            }
             rc=sqlite3_step(q)
         }
         guard rc==SQLITE_DONE else { throw fail(db) }

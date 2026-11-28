@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import MacSyncCore
 
@@ -181,7 +182,36 @@ final class MirrorDeletionTests: XCTestCase {
             availableCapacity: { _ in nil }
         )
         XCTAssertEqual(try retry.runOnce(enabled: true).copied, 1)
-        XCTAssertEqual(try mirror.runOnce().removed, 1)
+        mirror.onEvent={ event in print("MIRROR_RENAME_DIAGNOSTIC event=\(event)") }
+        let removal=try mirror.runOnce()
+        if removal.removed != 1,try f.journal.selectiveNameExceptionsInstalled() {
+            print("MIRROR_RENAME_DIAGNOSTIC summary=\(removal) targets=\(try f.journal.ordinaryMoveTargets(rootID:"photos"))")
+            var db:OpaquePointer?
+            if sqlite3_open_v2(f.database,&db,SQLITE_OPEN_READONLY,nil)==SQLITE_OK,let db {
+                defer { sqlite3_close(db) }
+                let queries=[
+                    "SELECT id,original_path,current_path,state,length(identity),observed_sequence,length(target_binding) FROM selective_name_exception",
+                    "SELECT exception_id,path FROM selective_name_guard",
+                    "SELECT exception_id,relative_path,kind,length(identity) FROM selective_name_detached",
+                    "SELECT id,relative_path,kind,completed,origin FROM change_queue",
+                    "SELECT job_id FROM queue_completion_ledger",
+                    "SELECT relative_path,kind,file_size,modified_at,change_stamp,length(lineage_observed_identity) FROM file_inventory",
+                    "SELECT 'publication',COUNT(*) FROM publication_intents UNION ALL SELECT 'retry',COUNT(*) FROM upload_retry UNION ALL SELECT 'recovery',COUNT(*) FROM transfer_recovery UNION ALL SELECT 'retired',COUNT(*) FROM retired_publication_evidence"
+                ]
+                for sql in queries {
+                    var q:OpaquePointer?
+                    guard sqlite3_prepare_v2(db,sql,-1,&q,nil)==SQLITE_OK,let q else { continue }
+                    while sqlite3_step(q)==SQLITE_ROW {
+                        let fields=(0..<sqlite3_column_count(q)).map { col in
+                            sqlite3_column_text(q,col).map { String(cString:$0) } ?? "NULL"
+                        }
+                        print("MIRROR_RENAME_DIAGNOSTIC \(fields.joined(separator:"|"))")
+                    }
+                    sqlite3_finalize(q)
+                }
+            }
+        }
+        XCTAssertEqual(removal.removed, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldTarget.path))
         XCTAssertEqual(try String(contentsOf: newTarget, encoding: .utf8), "simulated image 0")
     }

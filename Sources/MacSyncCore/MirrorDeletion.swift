@@ -219,8 +219,20 @@ public struct MirrorAuthorization: Codable, Equatable, Sendable {
                                      report:ArchiveAuditReport,shouldContinue:() -> Bool) throws -> Int {
         _ = try validated(journal:journal,mappings:mappings)
         let extras = Set(report.findings.filter { $0.kind == .extra && roots[$0.rootID] != nil }.map(\.id))
-        return try journal.completeQueueRebuild(token:token,verifiedExtraIDs:extras,
-                                                authorizationCutoff:cutoff,shouldContinue:shouldContinue)
+        var absences:[ChangeJournal.QueueRebuildAbsence]=[]
+        if try journal.selectiveNameExceptionsInstalled(),!extras.isEmpty {
+            for map in mappings where extras.contains(where:{$0.hasPrefix(map.rootID+"\0")}) {
+                guard shouldContinue() else { throw SeedVerificationError.cancelled }
+                guard let snapshot=try journal.lineageAbsenceSnapshot(rootID:map.rootID) else { continue }
+                let target=try DirectoryBinding.encoded(map.target)
+                let rows=try LocalScanner.scan(root:map.source,shouldContinue:shouldContinue)
+                guard try DirectoryBinding.encoded(map.target)==target else { throw MirrorDeletionFailure.volumeChanged }
+                absences.append(.init(rootID:map.rootID,rows:rows,snapshot:snapshot,verifiedTarget:target))
+            }
+            _ = try validated(journal:journal,mappings:mappings)
+        }
+        return try journal.completeQueueRebuildWithAbsences(token:token,verifiedExtraIDs:extras,
+            authorizationCutoff:cutoff,absences:absences,shouldContinue:shouldContinue)
     }
 
     fileprivate func validated(journal: ChangeJournal, mappings: [MountedFolderMapping]) throws -> [String: MirrorRootIdentity] {

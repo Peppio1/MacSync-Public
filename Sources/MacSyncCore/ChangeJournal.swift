@@ -251,9 +251,28 @@ public final class ChangeJournal {
     public func completeQueueRebuild(token:String, verifiedExtraIDs:Set<String> = [],
                                      authorizationCutoff:Int64 = Int64.max,
                                      shouldContinue:() -> Bool = { true }) throws -> Int {
+        try completeQueueRebuildWithAbsences(token:token,verifiedExtraIDs:verifiedExtraIDs,
+            authorizationCutoff:authorizationCutoff,absences:[],shouldContinue:shouldContinue)
+    }
+
+    struct QueueRebuildAbsence {
+        let rootID:String
+        let rows:[TrackedItem]
+        let snapshot:LineageAbsenceSnapshot
+        let verifiedTarget:String
+    }
+
+    @discardableResult
+    func completeQueueRebuildWithAbsences(token:String,verifiedExtraIDs:Set<String>,
+        authorizationCutoff:Int64,absences:[QueueRebuildAbsence],shouldContinue:()->Bool)throws->Int {
         try execute("BEGIN IMMEDIATE TRANSACTION;")
         do {
             guard try queueRebuildToken() == token, shouldContinue() else { throw SeedVerificationError.cancelled }
+            for evidence in absences {
+                guard try lineageAbsenceSnapshot(rootID:evidence.rootID)==evidence.snapshot else {
+                    throw SeedVerificationError.cancelled
+                }
+            }
             if token.hasPrefix("unilateral-name:"), try hasPendingNameRectification() {
                 throw JournalError.database("Rettifica pendente: risolvere prima i nomi dall'esito incerto")
             }
@@ -264,13 +283,13 @@ public final class ChangeJournal {
                 """)
             defer { sqlite3_finalize(query) }
             guard sqlite3_bind_int64(query,1,authorizationCutoff) == SQLITE_OK else { throw databaseFailure() }
-            var eligible:[Int64] = []
+            var eligible:[(Int64,String,String)] = []
             var rc = sqlite3_step(query)
             while rc == SQLITE_ROW {
                 guard shouldContinue() else { throw SeedVerificationError.cancelled }
                 let root = columnText(query,at:1), path = columnText(query,at:2)
                 if verifiedExtraIDs.contains(root + "\0" + path) && WindowsPathSafety.validRelativePath(path) {
-                    eligible.append(sqlite3_column_int64(query,0))
+                    eligible.append((sqlite3_column_int64(query,0),root,path))
                 }
                 rc = sqlite3_step(query)
             }
@@ -283,12 +302,15 @@ public final class ChangeJournal {
                 """)
             defer { sqlite3_finalize(update) }
             var restored=0
-            for id in eligible {
+            var restoredPaths:[String:Set<String>]=[:]
+            for (id,root,path) in eligible {
                 guard shouldContinue() else { throw SeedVerificationError.cancelled }
                 sqlite3_reset(update); sqlite3_clear_bindings(update)
                 guard sqlite3_bind_int64(update,1,id) == SQLITE_OK,
                       sqlite3_step(update) == SQLITE_DONE else { throw databaseFailure() }
-                restored += Int(sqlite3_changes(connection))
+                let changed=Int(sqlite3_changes(connection))
+                restored += changed
+                if changed==1 { restoredPaths[root,default:[]].insert(path) }
             }
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             // A retired deletion is evidence for THIS rebuild, not a
@@ -310,6 +332,19 @@ public final class ChangeJournal {
                 """)
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             try execute("DELETE FROM queue_rebuild_hold WHERE singleton=1;")
+            // Revalidate ONLY simple disappearance holds for the exact
+            // previously authorized jobs restored by this rebuild. The
+            // original ID/cutoff and the complete local scan still govern.
+            if let connection {
+                for evidence in absences {
+                    guard shouldContinue() else { throw SeedVerificationError.cancelled }
+                    guard let paths=restoredPaths[evidence.rootID],!paths.isEmpty else { continue }
+                    try SelectiveNameExceptionStore.resolveSimpleDisappearances(connection,root:evidence.rootID,
+                        rows:evidence.rows,verifiedTarget:evidence.verifiedTarget,onlyOriginalPaths:paths,
+                        shouldContinue:shouldContinue)
+                }
+            }
+            guard shouldContinue() else { throw SeedVerificationError.cancelled }
             try execute("COMMIT;")
             return restored
         } catch {
