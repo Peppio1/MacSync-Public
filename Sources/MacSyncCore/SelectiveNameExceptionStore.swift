@@ -1060,12 +1060,46 @@ enum SelectiveNameExceptionStore {
         return paths
     }
 
+    // APFS may change birth time when an application sets an earlier mtime.
+    // The device/inode prefix is a discovery hint only, not lineage proof.
+    // Restrict discovery to a single compatible file disappearance with
+    // no recorded alternate spelling, no remount and a known queue floor.
+    static func birthChangeHints(_ db:OpaquePointer,root:String)throws->[Data] {
+        guard try installed(db) else { return [] }
+        let columns=try prepare(db,"PRAGMA table_info(selective_name_exception);")
+        var available=false, step=sqlite3_step(columns)
+        while step==SQLITE_ROW {
+            if let name=sqlite3_column_text(columns,1),String(cString:name)=="observed_sequence" { available=true }
+            step=sqlite3_step(columns)
+        }
+        sqlite3_finalize(columns)
+        guard step==SQLITE_DONE else { throw fail(db) }
+        guard available else { return [] }
+        let q=try prepare(db,"""
+            SELECT e.identity FROM selective_name_exception e
+            WHERE e.root_id=?1 AND e.kind='file' AND e.state='missing' AND e.current_path IS NULL
+              AND e.identity IS NOT NULL AND e.observed_sequence IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id);
+            """)
+        defer { sqlite3_finalize(q) }
+        try bind(root,1,q,db)
+        var hints:[Data]=[],rc=sqlite3_step(q)
+        while rc==SQLITE_ROW {
+            guard sqlite3_column_bytes(q,0)==33,let p=sqlite3_column_blob(q,0) else { throw SourceNameLineageStore.Failure.invalid }
+            hints.append(Data(bytes:p,count:33))
+            rc=sqlite3_step(q)
+        }
+        guard rc==SQLITE_DONE else { throw fail(db) }
+        return hints
+    }
+
     /// The caller has already checked copy priority, exact root identity,
     /// full current local scan and targeted new-path destination metadata.
     /// No remote reads or filesystem mutation in this SQLite transaction.
     static func resolveOrdinaryMoves(_ db:OpaquePointer,root:String,sourceRows:[TrackedItem],
                                     targetRows:[String:[TrackedItem]],verifiedTarget:String,
-                                    shouldContinue:()->Bool)throws {
+                                    verifiedBirthChangePaths:Set<String>=[],shouldContinue:()->Bool)throws {
         guard try installed(db),!targetRows.isEmpty,sqlite3_get_autocommit(db)==0,
               try !rootUncertain(db,root:root) else { return }
         let q=try prepare(db,"""
@@ -1081,20 +1115,61 @@ enum SelectiveNameExceptionStore {
             """)
         defer { sqlite3_finalize(q) }
         try bind(root,1,q,db);try bind(verifiedTarget,2,q,db)
-        var entries:[(Int64,String,String,Int64)]=[]
+        var entries:[(Int64,String,String,Int64,Bool)]=[]
         var rc=sqlite3_step(q)
         while rc==SQLITE_ROW {
-            entries.append((sqlite3_column_int64(q,0),try string(q,1),try string(q,2),sqlite3_column_int64(q,3)))
+            entries.append((sqlite3_column_int64(q,0),try string(q,1),try string(q,2),sqlite3_column_int64(q,3),false))
             rc=sqlite3_step(q)
         }
         guard rc==SQLITE_DONE else { throw fail(db) }
+        // Only paths separately verified byte-for-byte outside the writer
+        // transaction can resolve a changed birth timestamp. Never update
+        // the stored historical identity or issue restoration evidence.
+        if !verifiedBirthChangePaths.isEmpty {
+            let alternate=try prepare(db,"""
+                SELECT e.id,e.original_path,e.observed_sequence
+                FROM file_inventory f JOIN selective_name_exception e ON e.root_id=f.root_id
+                JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
+                LEFT JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target'
+                WHERE f.root_id=?1 AND f.relative_path=?2 AND f.kind='file'
+                  AND e.kind='file' AND e.state='missing' AND e.current_path IS NULL AND e.observed_sequence IS NOT NULL
+                  AND substr(e.identity,1,16)=substr(f.lineage_observed_identity,1,16)
+                  AND e.identity<>f.lineage_observed_identity
+                  AND (t.stamp=e.target_binding AND t.stamp=?3 OR e.target_binding='' AND (t.stamp IS NULL OR t.stamp=?3))
+                  AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path)
+                  AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+                  AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0 AND c.kind='upsert');
+                """)
+            defer { sqlite3_finalize(alternate) }
+            for path in verifiedBirthChangePaths {
+                guard shouldContinue() else { throw SeedVerificationError.cancelled }
+                sqlite3_reset(alternate);sqlite3_clear_bindings(alternate)
+                try bind(root,1,alternate,db);try bind(path,2,alternate,db);try bind(verifiedTarget,3,alternate,db)
+                let first=sqlite3_step(alternate)
+                guard first==SQLITE_ROW || first==SQLITE_DONE else { throw fail(db) }
+                if first==SQLITE_ROW {
+                    let entry=(sqlite3_column_int64(alternate,0),try string(alternate,1),path,sqlite3_column_int64(alternate,2),true)
+                    let second=sqlite3_step(alternate)
+                    guard second==SQLITE_ROW || second==SQLITE_DONE else { throw fail(db) }
+                    if second==SQLITE_DONE { entries.append(entry) }
+                }
+            }
+        }
         guard !entries.isEmpty else { return }
-        var live:[Data:TrackedItem]=[:],foldCounts:[String:Int]=[:],identities:[Data:Int]=[:]
+        var live:[Data:TrackedItem]=[:],foldCounts:[String:Int]=[:],identities:[Data:Int]=[:],inodeCounts:[Data:Int]=[:]
         for row in sourceRows {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             guard live.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else { return }
             foldCounts[fold(row.relativePath),default:0]+=1
             if let identity=row.sourceLineageIdentity { identities[try SourceNameLineageStore.identityBytes(identity),default:0]+=1 }
+            if let fingerprint=row.verificationFingerprint {
+                var prefix=Data(capacity:16)
+                for value in [fingerprint.device,fingerprint.inode] {
+                    var word=value.bigEndian
+                    withUnsafeBytes(of:&word){prefix.append(contentsOf:$0)}
+                }
+                inodeCounts[prefix,default:0]+=1
+            }
         }
         let captured=try prepare(db,"SELECT relative_path,kind,identity FROM selective_name_detached WHERE exception_id=?;")
         defer { sqlite3_finalize(captured) }
@@ -1112,7 +1187,7 @@ enum SelectiveNameExceptionStore {
                   AND NOT EXISTS(SELECT 1 FROM change_queue later WHERE later.root_id=fresh.root_id AND later.relative_path=fresh.relative_path AND later.id>fresh.id));
             """)
         defer { sqlite3_finalize(proof) }
-        for (id,original,current,floor) in entries {
+        for (id,original,current,floor,birthChanged) in entries {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             let oldFold=fold(original),newFold=fold(current)
             guard WindowsPathSafety.validRelativePath(original),WindowsPathSafety.validRelativePath(current),
@@ -1156,11 +1231,14 @@ enum SelectiveNameExceptionStore {
                    let identity=next.sourceLineageIdentity,next.kind==kind,dst.kind==kind,
                    foldCounts[fold(nextPath)]==1,remoteFolds[fold(nextPath)]==1,
                    (kind=="directory" || (kind=="file" && next.size==dst.size && abs(next.modifiedAt-dst.modifiedAt)<=2)),
-                   try identityBytesEqual(identity,Data(bytes:pointer,count:33)),
-                   identities[Data(bytes:pointer,count:33)]==1 {
+                   let nextIdentity=try? SourceNameLineageStore.identityBytes(identity),
+                   (!birthChanged ? nextIdentity==Data(bytes:pointer,count:33) :
+                     (kind=="file" && key==oldKey && nextIdentity != Data(bytes:pointer,count:33) &&
+                      nextIdentity.prefix(16)==Data(bytes:pointer,count:16) && inodeCounts[Data(bytes:pointer,count:16)]==1)),
+                   identities[nextIdentity]==1 {
                     sqlite3_reset(proof);sqlite3_clear_bindings(proof)
                     try bind(root,1,proof,db);try bind(nextPath,2,proof,db)
-                    try bind(Data(bytes:pointer,count:33),3,proof,db);try bind(kind,4,proof,db)
+                    try bind(nextIdentity,3,proof,db);try bind(kind,4,proof,db)
                     guard sqlite3_bind_int64(proof,5,next.size)==SQLITE_OK,sqlite3_bind_double(proof,6,next.modifiedAt)==SQLITE_OK,
                           sqlite3_bind_int64(proof,9,floor)==SQLITE_OK else { throw fail(db) }
                     try bind(next.changeStamp ?? "",7,proof,db);try bind(old,8,proof,db)
@@ -1173,7 +1251,7 @@ enum SelectiveNameExceptionStore {
             }
             guard step==SQLITE_DONE else { throw fail(db) }
             sqlite3_reset(proof);sqlite3_reset(captured)
-            guard safe,rootSeen,count>0 else { continue }
+            guard safe,rootSeen,count>0,(!birthChanged || count==1) else { continue }
             // Remove only the selective veto. The ordinary mirror still
             // independently checks every old path, current job and authorization.
             for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {

@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import SQLite3
+import CryptoKit
 
 public struct MirrorDeletionPolicy: Equatable, Sendable {
     public let enabled: Bool
@@ -702,6 +703,27 @@ public final class MirrorDeletionWorker {
         return result
     }
 
+    // Exceptional single-file proof only; normal compatible moves and
+    // archive verification remain metadata-only here. Read the anchored
+    // leaf without following symlinks and reject any changed fingerprint.
+    private func birthChangeDigest(_ url:URL,expected:SeedFileFingerprint)throws->Data {
+        let fd=url.path.withCString{ Darwin.open($0,O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
+        guard fd>=0 else { throw SeedVerificationError.changedDuringRead }
+        let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer { try? handle.close() }
+        var st=stat()
+        guard fstat(fd,&st)==0,st.st_mode & mode_t(S_IFMT)==mode_t(S_IFREG),
+              SeedFileFingerprint(fileStat:st)==expected else { throw SeedVerificationError.changedDuringRead }
+        var hash=SHA256()
+        while true {
+            guard !cancellation.isCancelled,operationAllowed() else { throw SeedVerificationError.cancelled }
+            guard let chunk=try handle.read(upToCount:1024*1024),!chunk.isEmpty else { break }
+            hash.update(data:chunk)
+        }
+        guard fstat(fd,&st)==0,SeedFileFingerprint(fileStat:st)==expected else { throw SeedVerificationError.changedDuringRead }
+        return Data(hash.finalize())
+    }
+
     private func process(_ jobs: [QueuedChange], result: inout MirrorDeletionSummary,
                          availableRoots: inout Set<String>) throws {
         for job in jobs {
@@ -755,8 +777,23 @@ public final class MirrorDeletionWorker {
                 if !availableRoots.contains(job.rootID) {
                     let absenceSnapshot=try journal.lineageAbsenceSnapshot(rootID:job.rootID)
                     let ordinaryPaths=try journal.ordinaryMoveTargets(rootID:job.rootID)
+                    let birthHints=try journal.birthChangeHints(rootID:job.rootID)
                     let currentInventory = try LocalScanner.scan(root: mapping.source,shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() },
-                        collectSourceLineageIdentity:!ordinaryPaths.isEmpty)
+                        collectSourceLineageIdentity:!ordinaryPaths.isEmpty || !birthHints.isEmpty)
+                    var birthCandidates:[String:TrackedItem]=[:]
+                    if !birthHints.isEmpty {
+                        let hints=Dictionary(grouping:birthHints,by:{Data($0.prefix(16))})
+                        for row in currentInventory {
+                            guard !cancellation.isCancelled,operationAllowed() else { throw SeedVerificationError.cancelled }
+                            if row.kind=="file",WindowsPathSafety.validRelativePath(row.relativePath),
+                               let identity=row.sourceLineageIdentity {
+                                let key=try SourceNameLineageStore.identityBytes(identity)
+                                if let old=hints[Data(key.prefix(16))],old.count==1,old[0] != key {
+                                    birthCandidates[row.relativePath]=row
+                                }
+                            }
+                        }
+                    }
                     let verifiedTarget=try DirectoryBinding.encoded(mapping.target)
                     if authorization != nil && protections.emptyEnabled && currentInventory.isEmpty {
                         let reason = job.rootID + ": Sorgente completamente vuota"
@@ -766,8 +803,9 @@ public final class MirrorDeletionWorker {
                     // Only inspect the new subtree of a compatible move, never
                     // enumerate the entire destination for an ordinary mirror.
                     var ordinaryTargets:[String:[TrackedItem]]=[:]
+                    var verifiedBirthChangePaths=Set<String>()
                     let listing=AuditDirectoryListingCache()
-                    for path in ordinaryPaths {
+                    for path in Set(ordinaryPaths).union(birthCandidates.keys).sorted() {
                         if cancellation.isCancelled || !operationAllowed() { throw SeedVerificationError.cancelled }
                         do {
                             var parent=mapping.target
@@ -777,8 +815,23 @@ public final class MirrorDeletionWorker {
                                 parent.appendPathComponent(part)
                             }
                             guard parent.resolvingSymlinksInPath().path==parent.path else { throw MountedCopyError.destinationConflict }
-                            ordinaryTargets[path]=try LocalScanner.scan(root:mapping.target,subtree:parent,excludeManaged:true,preferPOSIXMetadata:true,
+                            let remote=try LocalScanner.scan(root:mapping.target,subtree:parent,excludeManaged:true,preferPOSIXMetadata:true,
                                 shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() })
+                            if let candidate=birthCandidates[path] {
+                                guard remote.count==1,let other=remote.first,other.kind=="file",
+                                      other.relativePath.utf8.elementsEqual(path.utf8),
+                                      let a=candidate.verificationFingerprint,let b=other.verificationFingerprint,
+                                      a.size==b.size,abs(a.modifiedAt-b.modifiedAt)<=2 else { continue }
+                                let local=try mapping.fileURL(relativePath:path,destination:false)
+                                guard local.resolvingSymlinksInPath().path==local.path else { continue }
+                                guard try birthChangeDigest(local,expected:a)==birthChangeDigest(parent,expected:b),
+                                      try SeededArchiveVerifier.fingerprint(local)==a,
+                                      try SeededArchiveVerifier.fingerprint(parent)==b else { continue }
+                                verifiedBirthChangePaths.insert(path)
+                                try? log.record(level:.info,rootID:job.rootID,action:"birth_change_verified",
+                                    relativePath:path,message:"Verifica eccezionale del nuovo percorso per contenuto")
+                            }
+                            ordinaryTargets[path]=remote
                         } catch SeedVerificationError.cancelled { throw SeedVerificationError.cancelled }
                         catch { continue } // Uncertain new path keeps its veto.
                     }
@@ -786,6 +839,7 @@ public final class MirrorDeletionWorker {
                     guard try DirectoryBinding.encoded(mapping.target)==verifiedTarget else { throw MountedCopyError.volumeChanged }
                     try journal.resolveLineageMissing(rootID:job.rootID,rows:currentInventory,snapshot:absenceSnapshot,
                         verifiedTarget:verifiedTarget,ordinaryTargets:ordinaryTargets,
+                        verifiedBirthChangePaths:verifiedBirthChangePaths,
                         shouldContinue:{ !self.cancellation.isCancelled && self.operationAllowed() })
                     availableRoots.insert(job.rootID)
                 }

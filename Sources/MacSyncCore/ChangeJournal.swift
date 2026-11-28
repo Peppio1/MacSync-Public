@@ -2296,8 +2296,14 @@ public final class ChangeJournal {
         return try SelectiveNameExceptionStore.ordinaryMoveTargets(connection,root:rootID)
     }
 
+    func birthChangeHints(rootID:String)throws->[Data] {
+        guard let connection else { return [] }
+        return try SelectiveNameExceptionStore.birthChangeHints(connection,root:rootID)
+    }
+
     func resolveLineageMissing(rootID:String,rows:[TrackedItem],snapshot:LineageAbsenceSnapshot?,
-                               verifiedTarget:String?=nil,ordinaryTargets:[String:[TrackedItem]]=[:],shouldContinue:()->Bool) throws {
+                               verifiedTarget:String?=nil,ordinaryTargets:[String:[TrackedItem]]=[:],
+                               verifiedBirthChangePaths:Set<String>=[],shouldContinue:()->Bool) throws {
         guard let connection,let snapshot else { return }
         try execute("BEGIN IMMEDIATE TRANSACTION;")
         do {
@@ -2309,7 +2315,8 @@ public final class ChangeJournal {
                 try SelectiveNameExceptionStore.resolveSimpleDisappearances(connection,root:rootID,rows:rows,verifiedTarget:verifiedTarget,shouldContinue:shouldContinue)
                 if let verifiedTarget,!ordinaryTargets.isEmpty {
                     try SelectiveNameExceptionStore.resolveOrdinaryMoves(connection,root:rootID,sourceRows:rows,
-                        targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,shouldContinue:shouldContinue)
+                        targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,
+                        verifiedBirthChangePaths:verifiedBirthChangePaths,shouldContinue:shouldContinue)
                 }
             }
             guard shouldContinue() else { throw SeedVerificationError.cancelled }

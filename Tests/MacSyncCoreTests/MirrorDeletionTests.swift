@@ -216,6 +216,34 @@ final class MirrorDeletionTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: newTarget, encoding: .utf8), "simulated image 0")
     }
 
+    func testChangedBirthWithDifferentDestinationContentKeepsOriginal() throws {
+        let f=try fixture()
+        defer { try? FileManager.default.removeItem(at:f.base) }
+        guard try f.journal.selectiveNameExceptionsInstalled() else { throw XCTSkip("Selective policy only") }
+        let fm=FileManager.default
+        let old=f.source.appendingPathComponent("photo0.dng")
+        let renamed=f.source.appendingPathComponent("renamed.dng")
+        let remote=f.destination.appendingPathComponent("renamed.dng")
+        let mirror=try worker(f,recover:false)
+        try fm.moveItem(at:old,to:renamed)
+        try fm.setAttributes([.creationDate:Date(timeIntervalSinceNow:-240),
+                              .modificationDate:Date(timeIntervalSinceNow:-120)],ofItemAtPath:renamed.path)
+        _=try LocalInventory(path:f.database).reconcile(rootID:"photos",root:f.source)
+        let copy=try MountedFolderCopyWorker(journal:f.journal,log:f.log,mappings:[f.mapping],minimumStableAge:0)
+        XCTAssertEqual(try copy.runCycle(enabled:true).copied,1)
+        let bytes=try Data(contentsOf:remote)
+        let mtime=try XCTUnwrap(try fm.attributesOfItem(atPath:remote.path)[.modificationDate] as? Date)
+        try Data(repeating:88,count:bytes.count).write(to:remote)
+        try fm.setAttributes([.modificationDate:mtime],ofItemAtPath:remote.path)
+        XCTAssertEqual(try mirror.runOnce().removed,0)
+        XCTAssertTrue(fm.fileExists(atPath:f.destination.appendingPathComponent("photo0.dng").path))
+        XCTAssertTrue(try f.journal.pending().contains{$0.kind == .delete && $0.relativePath=="photo0.dng"})
+        try bytes.write(to:remote)
+        try fm.setAttributes([.modificationDate:mtime],ofItemAtPath:remote.path)
+        XCTAssertEqual(try mirror.runOnce().removed,1)
+        XCTAssertEqual(try Data(contentsOf:remote),bytes)
+    }
+
     func testPendingNameCannotBeMirroredAwayWhileIndependentDeletionProceeds() throws {
         let f = try fixture(fileCount: 20)
         defer { try? FileManager.default.removeItem(at: f.base) }
