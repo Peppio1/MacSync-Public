@@ -49,6 +49,108 @@ final class SelectiveNameExceptionTests:XCTestCase {
         try body(source,target,path,inventory,journal)
     }
 
+
+    // Exercise activation on an ordinary pre-candidate database, not just
+    // a freshly created selective fixture. Use the genuine monitor startup.
+    func testSelectiveRuntimeMigrationPreservesExistingQueue()throws {
+        guard ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_SELECTIVE_NAMES"]=="1" else {
+            throw XCTSkip("Selective runtime migration opt-in")
+        }
+        let fm=FileManager.default
+        let base=fm.temporaryDirectory.appendingPathComponent("MacSync-selective-migration-"+UUID().uuidString).resolvingSymlinksInPath()
+        defer { try? fm.removeItem(at:base) }
+        let source=base.appendingPathComponent("source"),target=base.appendingPathComponent("target")
+        let path=base.appendingPathComponent("state.sqlite").path
+        let fixed=Date(timeIntervalSince1970:1_700_000_000)
+        for root in [source,target] {
+            try fm.createDirectory(at:root,withIntermediateDirectories:true)
+            let file=root.appendingPathComponent("old.jpg")
+            try Data([42]).write(to:file)
+            try fm.setAttributes([.modificationDate:fixed],ofItemAtPath:file.path)
+        }
+        let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path)
+        XCTAssertTrue(inventory.experimentalSelectiveNameExceptions)
+        inventory.experimentalSelectiveNameExceptions=false
+        inventory.experimentalSourceNameLineage=false
+        inventory.experimentalLineageQueueProtection=false
+        _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+        let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+        try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+        XCTAssertFalse(try journal.selectiveNameExceptionsInstalled())
+        let added=source.appendingPathComponent("new.jpg")
+        try Data([43,44]).write(to:added)
+        try fm.setAttributes([.modificationDate:fixed],ofItemAtPath:added.path)
+        _=try inventory.reconcile(rootID:"photos",root:source)
+        let pending=try journal.pending()
+        XCTAssertEqual(pending.count,1)
+        XCTAssertEqual(pending.first?.relativePath,"new.jpg")
+        let ready=expectation(description:"Migrated monitor ready")
+        ready.assertForOverFulfill=false
+        let monitor=LocalMonitorService { update in
+            if update.monitoring { ready.fulfill() }
+        }
+        monitor.start(roots:[MonitorRoot(id:"photos",url:source)],databasePath:path)
+        wait(for:[ready],timeout:20)
+        XCTAssertTrue(monitor.safetyGate.isReady)
+        monitor.stop()
+        let stopped=expectation(description:"Migrated monitor stopped")
+        monitor.afterStopped{stopped.fulfill()}
+        wait(for:[stopped],timeout:12)
+        XCTAssertTrue(try journal.selectiveNameExceptionsInstalled())
+        XCTAssertEqual(try journal.pending(),pending)
+        XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM file_inventory WHERE lineage_observed_identity IS NOT NULL;"),2)
+        XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;"),0)
+        let worker=try MountedFolderCopyWorker(journal:journal,log:SyncActivityLog(path:path),mappings:[map],minimumStableAge:0)
+        _=try worker.runCycle(enabled:true)
+        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("new.jpg")),Data([43,44]))
+        XCTAssertTrue(try journal.pending().isEmpty)
+        let report=try ArchiveAudit(journal:journal,mappings:[map]).run(mode:.quick,repair:true)
+        XCTAssertEqual(report.bytesRead,0)
+        XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_clean_baseline;"),1)
+        // Disabling the laboratory switch on a reopened instance cannot
+        // discard protection that is already persisted in SQLite.
+        let reopened=try LocalInventory(path:path)
+        reopened.experimentalSelectiveNameExceptions=false
+        XCTAssertTrue(try reopened.selectiveNameExceptionsActive())
+        let old=source.appendingPathComponent("old.jpg")
+        try fm.moveItem(at:old,to:source.appendingPathComponent("old.jpg."))
+        _=try reopened.reconcile(rootID:"photos",root:source)
+        let deletion=try XCTUnwrap(try journal.pending().first{$0.kind == .delete && $0.relativePath=="old.jpg"})
+        XCTAssertFalse(try journal.deletionIsCurrent(id:deletion.id,rootID:deletion.rootID,relativePath:deletion.relativePath))
+        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("old.jpg")),Data([42]))
+    }
+
+    // Before initial migration, identity of an offline disappearance is
+    // unknown. The candidate must not fabricate a publication or permit
+    // removal of the still existing server copy.
+    func testSelectiveMigrationUnknownOfflineRenameFailsClosed()throws {
+        let fm=FileManager.default
+        let base=fm.temporaryDirectory.appendingPathComponent("MacSync-selective-offline-"+UUID().uuidString).resolvingSymlinksInPath()
+        defer { try? fm.removeItem(at:base) }
+        let source=base.appendingPathComponent("source"),target=base.appendingPathComponent("target")
+        let path=base.appendingPathComponent("state.sqlite").path
+        for root in [source,target] {
+            try fm.createDirectory(at:root,withIntermediateDirectories:true)
+            try Data([17]).write(to:root.appendingPathComponent("old.jpg"))
+        }
+        let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path)
+        inventory.experimentalSourceNameLineage=false
+        inventory.experimentalLineageQueueProtection=false
+        inventory.experimentalSelectiveNameExceptions=false
+        _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+        let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+        try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+        XCTAssertFalse(try journal.selectiveNameExceptionsInstalled())
+        try fm.moveItem(at:source.appendingPathComponent("old.jpg"),to:source.appendingPathComponent("old.jpg."))
+        inventory.experimentalSelectiveNameExceptions=true
+        _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+        let old=try XCTUnwrap(try journal.pending().first{$0.kind == .delete && $0.relativePath=="old.jpg"})
+        XCTAssertFalse(try journal.deletionIsCurrent(id:old.id,rootID:old.rootID,relativePath:old.relativePath))
+        XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_restore_proof;"),0)
+        XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='old.jpg' AND identity IS NULL;"),1)
+        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("old.jpg")),Data([17]))
+    }
+
     func testOldFirstDirectoryExcursionPersistsOneRootAndProtectsDescendants()throws {
         try lab { source,target,path,inventory,journal in
             let fm=FileManager.default

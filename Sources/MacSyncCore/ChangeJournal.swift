@@ -2312,7 +2312,10 @@ public final class ChangeJournal {
                               sourceMatching:Bool,hasMoved:Bool,
                               snapshot:LineageAbsenceSnapshot?,shouldContinue:()->Bool)throws {
         guard let connection,let snapshot else { return }
-        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        let timing=SourceLineageTiming("selective_audit")
+        var committed=false
+        defer { timing.finish(items:sourceRows.count,committed:committed) }
+        try timing.measure("begin"){try execute("BEGIN IMMEDIATE TRANSACTION;")}
         do {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             // Schema migration is normally installed by inventory; do not
@@ -2322,7 +2325,7 @@ public final class ChangeJournal {
             guard (allMatching || (sourceMatching && hasMoved)),try lineageAbsenceSnapshot(rootID:mapping.rootID)==snapshot,
                   try queueRebuildToken()==nil,
                   try !SelectiveNameExceptionStore.rootUncertain(connection,root:mapping.rootID) else {
-                try execute("COMMIT;");return
+                try timing.measure("commit"){try execute("COMMIT;")};committed=true;return
             }
             let q=try prepare("""
                 SELECT 1 WHERE EXISTS(SELECT 1 FROM directory_bindings WHERE root_id=?1 AND role='source' AND stamp=?2)
@@ -2333,9 +2336,9 @@ public final class ChangeJournal {
             try bind(mapping.rootID,at:1,in:q);try bind(sourceBinding,at:2,in:q);try bind(targetBinding,at:3,in:q)
             let rc=sqlite3_step(q)
             guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw databaseFailure() }
-            guard rc==SQLITE_ROW,try inventoryMatchesSelectiveAudit(rootID:mapping.rootID,
-                    sourceRows:sourceRows,shouldContinue:shouldContinue) else {
-                try execute("COMMIT;");return
+            guard rc==SQLITE_ROW,try timing.measure("inventory_match",{try inventoryMatchesSelectiveAudit(rootID:mapping.rootID,
+                    sourceRows:sourceRows,shouldContinue:shouldContinue)}) else {
+                try timing.measure("commit"){try execute("COMMIT;")};committed=true;return
             }
             sqlite3_reset(q)
             let fs=mapping.targetVolume.fileSystem.lowercased()
@@ -2353,7 +2356,7 @@ public final class ChangeJournal {
             guard remaining==SQLITE_ROW || remaining==SQLITE_DONE else { throw databaseFailure() }
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             guard allMatching,remaining==SQLITE_DONE else {
-                try execute("COMMIT;");return
+                try timing.measure("commit"){try execute("COMMIT;")};committed=true;return
             }
             if ["apfs","hfs","smbfs"].contains(fs),
                try SelectiveNameExceptionStore.hasExceptions(connection,root:mapping.rootID) {
@@ -2361,10 +2364,11 @@ public final class ChangeJournal {
                     source:sourceBinding,target:targetBinding,sourceRows:Array(sourceRows.values),targetRows:Array(targetRows.values),
                     nativeTarget:fs != "smbfs",shouldContinue:shouldContinue)
             }
-            try SelectiveNameExceptionStore.certifyCleanBaseline(connection,root:mapping.rootID,
-                source:sourceBinding,target:targetBinding,snapshot:snapshot)
+            try timing.measure("certificate"){try SelectiveNameExceptionStore.certifyCleanBaseline(connection,root:mapping.rootID,
+                source:sourceBinding,target:targetBinding,snapshot:snapshot)}
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
-            try execute("COMMIT;")
+            try timing.measure("commit"){try execute("COMMIT;")}
+            committed=true
         } catch { try? execute("ROLLBACK;");throw error }
     }
 

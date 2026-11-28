@@ -21,6 +21,10 @@ jobs:
         env:
           MACSYNC_SELECTIVE_BULK: '1'
         run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests|SourceNameLineageIntegratedLayoutTests|SourceNameLineageStoreTests|SourceNameLineageQueueTests|SourceNameLineageAuditTests|SourceNameLineageTransferTests|LocalInventoryTests|MirrorDeletionTests|ApplicationRollbackTests|FSEventsWatcherTests|SignedUpdatePolicyTests'
+      - name: Activate candidate on an existing database via native monitor startup
+        env:
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testSelectiveRuntimeMigrationPreservesExistingQueue|SelectiveNameExceptionTests/testSelectiveMigrationUnknownOfflineRenameFailsClosed'
       - name: Same-runner baseline and three layouts
         env:
           MACSYNC_LINEAGE_PERFORMANCE: '1'
@@ -62,6 +66,15 @@ jobs:
       - name: Cleanup disposable share
         if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
+  general-regression:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Full default-policy regression suite
+        run: swift test -Xswiftc -warnings-as-errors
   large-finalist:
     runs-on: macos-15
     timeout-minutes: 60
