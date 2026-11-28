@@ -61,6 +61,12 @@ stage="check isolated HTTP readiness"
 curl --fail --silent --show-error --max-time 5 "$feed/" >/dev/null
 echo "LAB: isolated HTTP server ready"
 labid="org.macsync.ci.install-lab"
+previous_version="${MACSYNC_RECOVERY_LAB_PREVIOUS:-0.18.3}"
+candidate_version="${MACSYNC_RECOVERY_LAB_CANDIDATE:-0.18.4}"
+previous_build="${MACSYNC_RECOVERY_LAB_PREVIOUS_BUILD:-183}"
+candidate_build="${MACSYNC_RECOVERY_LAB_CANDIDATE_BUILD:-184}"
+export MACSYNC_RECOVERY_LAB_PREVIOUS="$previous_version"
+export MACSYNC_RECOVERY_LAB_CANDIDATE="$candidate_version"
 make_fixture() {
   app="$1"; version="$2"; build="$3"; feedname="$4"
   stage="prepare fixture $version"
@@ -77,8 +83,8 @@ make_fixture() {
   codesign --force --sign - "$app"
   codesign --verify --deep --strict "$app"
 }
-make_fixture "$root/target/MacSync.app" 0.18.3 183 appcast.xml
-make_fixture "$root/new/MacSync.app" 0.18.4 184 appcast.xml
+make_fixture "$root/target/MacSync.app" "$previous_version" "$previous_build" appcast.xml
+make_fixture "$root/new/MacSync.app" "$candidate_version" "$candidate_build" appcast.xml
 stage="build and sign test archive"
 ditto -c -k --sequesterRsrc --keepParent "$root/new/MacSync.app" "$root/www/update.zip"
 sig="$("$sign" -f "$key" -p "$root/www/update.zip")"
@@ -87,8 +93,8 @@ length="$(stat -f %z "$root/www/update.zip")"
 cat > "$root/www/appcast.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
-<title>MacSync isolated test</title><item><title>MacSync 0.18.4</title>
-<sparkle:version>184</sparkle:version><sparkle:shortVersionString>0.18.4</sparkle:shortVersionString>
+<title>MacSync isolated test</title><item><title>MacSync $candidate_version</title>
+<sparkle:version>$candidate_build</sparkle:version><sparkle:shortVersionString>$candidate_version</sparkle:shortVersionString>
 <enclosure url="$feed/update.zip" sparkle:edSignature="$sig" length="$length" type="application/octet-stream"/>
 </item></channel></rss>
 XML
@@ -112,20 +118,25 @@ subprocess.run([sys.argv[1], sys.argv[2]], check=True, timeout=150)
 PY
   for i in $(seq 1 40); do
     result="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$root/target/MacSync.app/Contents/Info.plist" 2>/dev/null || true)"
-    test "$result" = 0.18.4 && break
+    test "$result" = "$candidate_version" && break
     sleep 0.5
   done
-  test "$result" = 0.18.4
+  test "$result" = "$candidate_version"
   codesign --verify --deep --strict "$root/target/MacSync.app"
-  echo "Sparkle isolated installation 0.18.3 -> 0.18.4 succeeded."
+  echo "Sparkle isolated installation $previous_version -> $candidate_version succeeded."
 }
 phase rollback prepare
 install_valid
 phase rollback interrupted-start
 phase rollback recover
 phase rollback finish
-# The real previous application has now been restored; use a separate
-# synthetic archive for a second actual Sparkle install and successful boot.
+# Repeat forward installation against the SAME restored application and
+# the SAME persisted queue, not merely an independent successful fixture.
+phase rollback reupgrade-prepare
+install_valid
+phase rollback reupgrade-finish
+# An additional independent successful installation exercises the normal path.
+make_fixture "$root/target/MacSync.app" "$previous_version" "$previous_build" appcast.xml
 phase success prepare
 install_valid
 phase success finish
@@ -133,7 +144,7 @@ phase success finish
 # signed feed and signature intact. No replacement may occur.
 mkdir "$root/bad"
 labid="org.macsync.ci.install-lab-tampered"
-make_fixture "$root/bad/MacSync.app" 0.18.3 183 appcast.xml
+make_fixture "$root/bad/MacSync.app" "$previous_version" "$previous_build" appcast.xml
 # Use the same identifier as the update; distinct preferences are reset.
 # Distinct bundle ID itself would otherwise mask the signature test.
  /usr/libexec/PlistBuddy -c 'Set CFBundleIdentifier org.macsync.ci.install-lab' "$root/bad/MacSync.app/Contents/Info.plist"
@@ -160,7 +171,7 @@ print(r.stdout)
 if r.returncode not in (12,13) or "LAB: downloading" not in r.stdout or "SUSparkleErrorDomain:4005" not in r.stdout:
     raise SystemExit("Tampered test did not reach download followed by an updater error")
 PY
-test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$root/bad/MacSync.app/Contents/Info.plist")" = 0.18.3
+test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$root/bad/MacSync.app/Contents/Info.plist")" = "$previous_version"
 codesign --verify --deep --strict "$root/bad/MacSync.app"
 echo "Tampered archive did not replace the original application."
 phase tampered finish

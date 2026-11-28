@@ -305,11 +305,19 @@ public final class LocalInventory {
     // Same opt-in policy for monitor, audit and copy writers.
     var experimentalSourceNameLineage = SourceLineageRuntimePolicy.enabled
     var experimentalLineageQueueProtection = SourceLineageRuntimePolicy.enabled
-    // Candidate startup is opt-in. Once installed, durable protection remains
-    // active even after the process switch is removed; no UI or release default.
+    // The packaged application enables the validated selective policy.
+    // Unbundled tools/tests retain the opt-in lab switch; installed durable
+    // protections remain enforced independently of any startup switch.
     private var selectiveOverride:Bool?
     var experimentalSelectiveNameExceptions:Bool {
-        get { selectiveOverride ?? (!experimentalSourceNameLineage && ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_SELECTIVE_NAMES"] == "1") }
+        get {
+            if let selectiveOverride { return selectiveOverride }
+            guard !experimentalSourceNameLineage else { return false }
+            if let explicit=ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_SELECTIVE_NAMES"] {
+                return explicit=="1"
+            }
+            return Bundle.main.object(forInfoDictionaryKey:"MacSyncSelectiveNameExceptions") as? Bool == true
+        }
         set { selectiveOverride=newValue }
     }
     var experimentalInventoryLineageLayout = ProcessInfo.processInfo.environment["MACSYNC_INTERNAL_INVENTORY_LINEAGE"] == "1"

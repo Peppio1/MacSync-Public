@@ -16,6 +16,8 @@ final class UpdateRecoveryIntegrationTests: XCTestCase {
         guard root.path.hasPrefix(tmp.path + "/macsync-install-lab.") else {
             throw ApplicationRollback.Failure("Laboratorio non isolato")
         }
+        let previousVersion=env["MACSYNC_RECOVERY_LAB_PREVIOUS"] ?? "0.18.3"
+        let candidateVersion=env["MACSYNC_RECOVERY_LAB_CANDIDATE"] ?? "0.18.4"
         let scenario = try XCTUnwrap(env["MACSYNC_RECOVERY_LAB_SCENARIO"])
         guard ["rollback", "success", "tampered"].contains(scenario) else {
             throw ApplicationRollback.Failure("Scenario sconosciuto")
@@ -65,7 +67,7 @@ final class UpdateRecoveryIntegrationTests: XCTestCase {
                 XCTAssertGreaterThan(try journal.pending().count, 0)
                 try ApplicationRollback.databaseDigest(coordinator.database, scratch: state).write(to: digestURL)
                 let snapshot = try coordinator.createSnapshot(application: app, preferences: defaults.dictionaryRepresentation())
-                try coordinator.begin(application: app, previous: "0.18.3", requested: "0.18.4",
+                try coordinator.begin(application: app, previous: previousVersion, requested: candidateVersion,
                                       snapshot: snapshot, defaults: defaults)
                 XCTAssertTrue(fm.fileExists(atPath: marker.path))
                 XCTAssertTrue(fm.isExecutableFile(atPath: snapshot.appendingPathComponent("Ripristina MacSync.command").path))
@@ -76,7 +78,7 @@ final class UpdateRecoveryIntegrationTests: XCTestCase {
                 // A restart that has not completed initialization must keep
                 // the marker. Exiting this test simulates that interrupted boot.
                 let pending = try XCTUnwrap(coordinator.startup(application: app, defaults: defaults))
-                XCTAssertEqual(Bundle(url: app)?.infoDictionary?["CFBundleShortVersionString"] as? String, "0.18.4")
+                XCTAssertEqual(Bundle(url: app)?.infoDictionary?["CFBundleShortVersionString"] as? String, candidateVersion)
                 XCTAssertTrue(fm.fileExists(atPath: marker.path))
                 try digestMatches()
                 safetyOff()
@@ -87,16 +89,49 @@ final class UpdateRecoveryIntegrationTests: XCTestCase {
                 let pending = try coordinator.loadPending()
                 XCTAssertThrowsError(try coordinator.recover(from: pending.snapshot, isStopped: { false }, confirm: { _ in true }))
                 XCTAssertNil(try coordinator.recover(from: pending.snapshot, isStopped: { true }, confirm: { _ in false }))
-                try ApplicationRollback.validateBundle(app, version: "0.18.4", identifier: "org.macsync.ci.install-lab", publicKey: key)
+                try ApplicationRollback.validateBundle(app, version: candidateVersion, identifier: "org.macsync.ci.install-lab", publicKey: key)
                 let preserved = try XCTUnwrap(coordinator.recover(from: pending.snapshot, isStopped: { true }, confirm: { _ in true }))
                 try ApplicationRollback.validateBundle(preserved.appendingPathComponent("MacSync.app"), version: "0.18.4",
                                                         identifier: "org.macsync.ci.install-lab", publicKey: key)
-                try ApplicationRollback.validateBundle(app, version: "0.18.3", identifier: "org.macsync.ci.install-lab", publicKey: key)
+                try ApplicationRollback.validateBundle(app, version: previousVersion, identifier: "org.macsync.ci.install-lab", publicKey: key)
                 XCTAssertTrue(fm.fileExists(atPath: marker.path))
                 try digestMatches()
+            } else if phase == "reupgrade-prepare" {
+                XCTAssertEqual(scenario,"rollback")
+                XCTAssertFalse(fm.fileExists(atPath:marker.path))
+                try ApplicationRollback.validateBundle(app,version:previousVersion,identifier:"org.macsync.ci.install-lab",publicKey:key)
+                try digestMatches()
+                safetyOff()
+                let snapshot=try coordinator.createSnapshot(application:app,preferences:defaults.dictionaryRepresentation())
+                try coordinator.begin(application:app,previous:previousVersion,requested:candidateVersion,
+                                      snapshot:snapshot,defaults:defaults)
+                try digestMatches()
+            } else if phase == "reupgrade-finish" {
+                XCTAssertEqual(scenario,"rollback")
+                let pending=try XCTUnwrap(coordinator.startup(application:app,defaults:defaults))
+                try ApplicationRollback.validateBundle(app,version:candidateVersion,identifier:"org.macsync.ci.install-lab",publicKey:key)
+                try ArchiveDatabaseSafety.verify(coordinator.database)
+                try digestMatches()
+                try coordinator.complete(pending,defaults:defaults)
+                XCTAssertFalse(fm.fileExists(atPath:marker.path))
+                safetyOff()
+                // Activate the candidate on the very same preserved queue.
+                // This simulates the application's bundled policy without
+                // launching its production UI or operating on real data.
+                let journal=try ChangeJournal(path:coordinator.database.path)
+                let jobs=try journal.pending()
+                let inventory=try LocalInventory(path:coordinator.database.path)
+                inventory.experimentalSourceNameLineage=false
+                inventory.experimentalLineageQueueProtection=false
+                inventory.experimentalSelectiveNameExceptions=true
+                _=try inventory.reconcile(rootID:"lab",root:source)
+                XCTAssertTrue(try journal.selectiveNameExceptionsInstalled())
+                XCTAssertEqual(try journal.pending(),jobs)
+                XCTAssertEqual(try Data(contentsOf:source.appendingPathComponent("photo.jpg")),Data("queued photo fixture".utf8))
+                try ArchiveDatabaseSafety.verify(coordinator.database)
             } else if phase == "finish" {
                 let pending = try XCTUnwrap(coordinator.startup(application: app, defaults: defaults))
-                let expected = scenario == "success" ? "0.18.4" : "0.18.3"
+                let expected = scenario == "success" ? candidateVersion : previousVersion
                 try ApplicationRollback.validateBundle(app, version: expected, identifier: "org.macsync.ci.install-lab", publicKey: key)
                 _ = try LocalInventory(path: coordinator.database.path)
                 _ = try ChangeJournal(path: coordinator.database.path)
