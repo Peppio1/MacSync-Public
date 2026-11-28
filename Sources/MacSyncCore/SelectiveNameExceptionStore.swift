@@ -763,6 +763,7 @@ enum SelectiveNameExceptionStore {
         // initial scan needs to check incompatible paths, not publish history.
         var missing:[TrackedItem]=[]
         var candidates:[(TrackedItem,Data?)]=[]
+        var validation=WindowsPathSafety.ComponentValidationCache()
         for (path,old) in before {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             guard !FileExclusionPolicy.excludes(path,enabled:ignoreDSStore) else { continue }
@@ -772,7 +773,7 @@ enum SelectiveNameExceptionStore {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             // A truly pristine inventory has no previous identities to
             // resolve. Only incompatible names can create exceptions.
-            if pristine && WindowsPathSafety.validRelativePath(row.relativePath) { continue }
+            if pristine && validation.validPath(row.relativePath) { continue }
             let old=before[row.relativePath]
             let identity=try row.sourceLineageIdentity.map{try SourceNameLineageStore.identityBytes($0)}
             if old == nil || old?.storedLineageIdentity != identity {
@@ -800,7 +801,7 @@ enum SelectiveNameExceptionStore {
         for (row,identity) in candidates.sorted(by:{$0.0.relativePath.utf8.count<$1.0.relativePath.utf8.count}) {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             if ancestors(row.relativePath).contains(where:{coveredNew.contains(Data($0.utf8))}) { continue }
-            let compatible=WindowsPathSafety.validRelativePath(row.relativePath)
+            let compatible=validation.validPath(row.relativePath)
             let unique=identity.flatMap{counts[$0]==1 ? $0:nil}
             if try writer.observed(path:row.relativePath,identity:unique,kind:row.kind,
                 compatible:compatible,lookForMove:!pristine && unique != nil),row.kind=="directory" {
@@ -897,7 +898,9 @@ enum SelectiveNameExceptionStore {
             JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
             JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target' AND t.stamp=e.target_binding
             WHERE e.root_id=?1 AND e.state='missing' AND e.current_path IS NULL AND e.identity IS NOT NULL
-              AND (SELECT COUNT(*) FROM selective_name_guard g WHERE g.exception_id=e.id)=1
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path
+                AND NOT EXISTS(SELECT 1 FROM selective_retired_invalid r WHERE r.exception_id=e.id AND r.path=g.path AND r.identity=e.identity))
               AND EXISTS(SELECT 1 FROM selective_name_detached d WHERE d.exception_id=e.id AND d.relative_path=e.original_path AND d.identity=e.identity)
               AND NOT EXISTS(SELECT 1 FROM selective_name_detached d WHERE d.exception_id=e.id AND d.identity IS NULL)
               AND NOT EXISTS(SELECT 1 FROM file_inventory f WHERE f.root_id=e.root_id
@@ -939,6 +942,10 @@ enum SelectiveNameExceptionStore {
         }
         let detached=try prepare(db,"SELECT identity FROM selective_name_detached WHERE exception_id=?;")
         defer { sqlite3_finalize(detached) }
+        let guards=try prepare(db,"SELECT path FROM selective_name_guard WHERE exception_id=?;")
+        defer { sqlite3_finalize(guards) }
+        let quarantine=try prepare(db,"INSERT OR IGNORE INTO selective_smb_quarantine(root_id,path,folded) VALUES(?,?,?);")
+        defer { sqlite3_finalize(quarantine) }
         for (id,path) in candidates {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             let folded=fold(path)
@@ -958,6 +965,30 @@ enum SelectiveNameExceptionStore {
             }
             guard step==SQLITE_DONE else { throw fail(db) }
             guard absent,count>0 else { continue }
+            sqlite3_reset(guards);sqlite3_clear_bindings(guards)
+            guard sqlite3_bind_int64(guards,1,id)==SQLITE_OK else { throw fail(db) }
+            var literals:[String]=[],allAbsent=true
+            step=sqlite3_step(guards)
+            while step==SQLITE_ROW {
+                guard shouldContinue() else { throw SeedVerificationError.cancelled }
+                let spelling=try string(guards,0)
+                if !exact(spelling,path) {
+                    let alias=fold(spelling)
+                    // The SQL receipt proves only the exact old job was
+                    // never published. Retain the literal veto separately.
+                    if WindowsPathSafety.validRelativePath(spelling) ||
+                       livePaths.contains(where:{$0==alias || $0.hasPrefix(alias+"/")}) { allAbsent=false }
+                    else { literals.append(spelling) }
+                }
+                step=sqlite3_step(guards)
+            }
+            guard step==SQLITE_DONE else { throw fail(db) }
+            guard allAbsent else { continue }
+            for literal in literals {
+                sqlite3_reset(quarantine);sqlite3_clear_bindings(quarantine)
+                try bind(root,1,quarantine,db);try bind(literal,2,quarantine,db);try bind(fold(literal),3,quarantine,db)
+                guard sqlite3_step(quarantine)==SQLITE_DONE else { throw fail(db) }
+            }
             // Remove ONLY this exception's veto. Normal mirror rules,
             // copy-first, current job validation and other guards still apply.
             for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
@@ -1305,10 +1336,12 @@ enum SelectiveNameExceptionStore {
         }
     }
 
-    static func hasExceptions(_ db:OpaquePointer)throws->Bool {
+    static func hasExceptions(_ db:OpaquePointer,root:String?=nil)throws->Bool {
         guard try installed(db) else { return false }
-        let q=try prepare(db,"SELECT 1 FROM selective_name_exception LIMIT 1;")
+        let q=try prepare(db,root == nil ? "SELECT 1 FROM selective_name_exception LIMIT 1;" :
+            "SELECT 1 FROM selective_name_exception WHERE root_id=? LIMIT 1;")
         defer { sqlite3_finalize(q) }
+        if let root { try bind(root,1,q,db) }
         let rc=sqlite3_step(q)
         guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw fail(db) }
         return rc==SQLITE_ROW

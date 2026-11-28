@@ -2282,8 +2282,33 @@ public final class ChangeJournal {
         return try SelectiveNameExceptionStore.hasMovedExceptions(connection,root:rootID)
     }
 
+    private func inventoryMatchesSelectiveAudit(rootID:String,sourceRows:[String:TrackedItem],
+                                                shouldContinue:()->Bool)throws->Bool {
+        let stmt=try prepare("SELECT relative_path,kind,file_size,modified_at,change_stamp FROM file_inventory WHERE root_id=?;")
+        defer { sqlite3_finalize(stmt) }
+        try bind(rootID,at:1,in:stmt)
+        var count=0
+        while true {
+            guard shouldContinue() else { throw SeedVerificationError.cancelled }
+            let rc=sqlite3_step(stmt)
+            if rc==SQLITE_DONE { return count==sourceRows.count }
+            guard rc==SQLITE_ROW else { throw databaseFailure() }
+            let path=columnText(stmt,at:0)
+            guard let item=sourceRows[path],item.relativePath.utf8.elementsEqual(path.utf8),
+                  item.kind==columnText(stmt,at:1) else { return false }
+            if item.kind=="file" {
+                guard item.size==sqlite3_column_int64(stmt,2),
+                      abs(item.modifiedAt-sqlite3_column_double(stmt,3))<0.002,
+                      let stamp=item.changeStamp,sqlite3_column_type(stmt,4) != SQLITE_NULL,
+                      stamp==columnText(stmt,at:4) else { return false }
+            }
+            count+=1
+            if count>sourceRows.count { return false }
+        }
+    }
+
     func finishSelectiveAudit(mapping:MountedFolderMapping,sourceBinding:String,targetBinding:String,
-                              sourceRows:[TrackedItem],targetRows:[TrackedItem],allMatching:Bool,
+                              sourceRows:[String:TrackedItem],targetRows:[String:TrackedItem],allMatching:Bool,
                               sourceMatching:Bool,hasMoved:Bool,
                               snapshot:LineageAbsenceSnapshot?,shouldContinue:()->Bool)throws {
         guard let connection,let snapshot else { return }
@@ -2308,14 +2333,15 @@ public final class ChangeJournal {
             try bind(mapping.rootID,at:1,in:q);try bind(sourceBinding,at:2,in:q);try bind(targetBinding,at:3,in:q)
             let rc=sqlite3_step(q)
             guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw databaseFailure() }
-            guard rc==SQLITE_ROW,try inventoryMatchesForShutdown(rootID:mapping.rootID,scanned:sourceRows) else {
+            guard rc==SQLITE_ROW,try inventoryMatchesSelectiveAudit(rootID:mapping.rootID,
+                    sourceRows:sourceRows,shouldContinue:shouldContinue) else {
                 try execute("COMMIT;");return
             }
             sqlite3_reset(q)
             let fs=mapping.targetVolume.fileSystem.lowercased()
             if hasMoved,sourceMatching,["apfs","hfs","smbfs"].contains(fs) {
                 try SelectiveNameExceptionStore.resolveAuditedMoves(connection,root:mapping.rootID,
-                    source:sourceBinding,target:targetBinding,sourceRows:sourceRows,targetRows:targetRows,
+                    source:sourceBinding,target:targetBinding,sourceRows:Array(sourceRows.values),targetRows:Array(targetRows.values),
                     nativeTarget:fs != "smbfs",shouldContinue:shouldContinue)
             }
             // A clean-root certificate and the returned-name resolver
@@ -2329,9 +2355,10 @@ public final class ChangeJournal {
             guard allMatching,remaining==SQLITE_DONE else {
                 try execute("COMMIT;");return
             }
-            if ["apfs","hfs","smbfs"].contains(fs) {
+            if ["apfs","hfs","smbfs"].contains(fs),
+               try SelectiveNameExceptionStore.hasExceptions(connection,root:mapping.rootID) {
                 try SelectiveNameExceptionStore.resolveAuditedRestorations(connection,root:mapping.rootID,
-                    source:sourceBinding,target:targetBinding,sourceRows:sourceRows,targetRows:targetRows,
+                    source:sourceBinding,target:targetBinding,sourceRows:Array(sourceRows.values),targetRows:Array(targetRows.values),
                     nativeTarget:fs != "smbfs",shouldContinue:shouldContinue)
             }
             try SelectiveNameExceptionStore.certifyCleanBaseline(connection,root:mapping.rootID,

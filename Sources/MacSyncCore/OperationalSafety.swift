@@ -125,6 +125,12 @@ public final class MonitorSafetyGate: @unchecked Sendable {
 /// Conservative Windows/SMB component rules. Apply also to ordinary uploads,
 /// not just archive audits. Reject rather than silently rename.
 public enum WindowsPathSafety {
+    // Fixed Windows device names are immutable. Construct once, not for
+    // every component of every inventory/audit path.
+    private static let reservedDeviceNames:Set<String> = Set(
+        ["CON","PRN","AUX","NUL","CLOCK$","CONIN$","CONOUT$"]
+        + (1...9).flatMap { ["COM\($0)","LPT\($0)"] }
+        + ["COM¹","COM²","COM³","LPT¹","LPT²","LPT³"])
     public static func validComponent(_ name: String) -> Bool {
         guard !name.isEmpty, name.utf16.count <= 255, name != ".", name != "..",
               !name.hasSuffix("."), !name.hasSuffix(" "),
@@ -133,14 +139,31 @@ public enum WindowsPathSafety {
         else { return false }
         let stem = String(name.split(separator:".",omittingEmptySubsequences:false).first ?? "")
             .trimmingCharacters(in:.whitespaces).uppercased()
-        let reserved = ["CON","PRN","AUX","NUL","CLOCK$","CONIN$","CONOUT$"]
-            + (1...9).flatMap { ["COM\($0)","LPT\($0)"] }
-            + ["COM¹","COM²","COM³","LPT¹","LPT²","LPT³"]
-        return !reserved.contains(stem)
+        return !reservedDeviceNames.contains(stem)
     }
     public static func validRelativePath(_ path: String) -> Bool {
         !path.isEmpty && path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy { validComponent(String($0)) }
     }
+    /// Bounded per-operation exact-spelling cache. No canonical/folded key
+    /// may stand in for the validation of a different literal component.
+    struct ComponentValidationCache {
+        private var values:[Data:Bool]=[:]
+        mutating func validPath(_ path:String)->Bool {
+            guard !path.isEmpty else { return false }
+            for part in path.split(separator:"/",omittingEmptySubsequences:false) {
+                let key=Data(part.utf8)
+                if let valid=values[key] {
+                    if !valid { return false }
+                } else {
+                    let valid=WindowsPathSafety.validComponent(String(part))
+                    if values.count<4096 { values[key]=valid }
+                    if !valid { return false }
+                }
+            }
+            return true
+        }
+    }
+
     /// Deletion eligibility is not permission to create a Windows path.
     /// Allow repairable literal names only, never reserved devices, managed
     /// paths, traversal, controls or alternate path separators.

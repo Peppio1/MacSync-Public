@@ -835,17 +835,18 @@ public final class ArchiveAudit {
                 guard let src=pair.sourceBinding,let dst=pair.targetBinding,
                       try DirectoryBinding.encoded(pair.mapping.source)==src,
                       try DirectoryBinding.encoded(pair.mapping.target)==dst else { throw MountedCopyError.volumeChanged }
+                var nameValidation=WindowsPathSafety.ComponentValidationCache()
                 let allMatching=pair.source.count==pair.target.count &&
                     !findings.contains(where:{$0.rootID==pair.mapping.rootID &&
-                        ($0.kind != .matching || !WindowsPathSafety.validRelativePath($0.relativePath))})
+                        ($0.kind != .matching || !nameValidation.validPath($0.relativePath))})
                 let sourceMatching = allMatching || (selectiveMovedRoots.contains(pair.mapping.rootID) &&
                     !findings.contains(where:{$0.rootID==pair.mapping.rootID &&
-                        (($0.kind != .matching && $0.kind != .extra) || !WindowsPathSafety.validRelativePath($0.relativePath))}))
+                        (($0.kind != .matching && $0.kind != .extra) || !nameValidation.validPath($0.relativePath))}))
                 var retries=0
                 while true {
                     do {
                         try journal.finishSelectiveAudit(mapping:pair.mapping,sourceBinding:src,targetBinding:dst,
-                            sourceRows:Array(pair.source.values),targetRows:Array(pair.target.values),
+                            sourceRows:pair.source,targetRows:pair.target,
                             allMatching:allMatching,sourceMatching:sourceMatching,
                             hasMoved:selectiveMovedRoots.contains(pair.mapping.rootID),
                             snapshot:selectiveSnapshots[pair.mapping.rootID],

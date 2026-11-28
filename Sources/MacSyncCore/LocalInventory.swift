@@ -956,6 +956,10 @@ public final class LocalInventory {
     private struct SiblingKey: Hashable {
         let parent:String
         let folded:String
+        init(parent:String,folded:String) {
+            self.parent=parent
+            self.folded=folded
+        }
         init(path:String) {
             let parts = path.split(separator:"/",omittingEmptySubsequences:false)
             parent = parts.dropLast().joined(separator:"/")
@@ -995,11 +999,21 @@ public final class LocalInventory {
         let remove = try prepare("DELETE FROM source_name_members WHERE root_id=? AND relative_path=?;")
         defer { sqlite3_finalize(remove) }
         var affected = Set<SiblingKey>()
+        var leafCache:[Data:(folded:String,reason:String)]=[:]
         for (path,item) in current {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             // A content-only change cannot change the name or its aliases.
             if !rebuild && before[path]?.kind == item.kind { continue }
-            let key=SiblingKey(path:path)
+            let parts=path.split(separator:"/",omittingEmptySubsequences:false)
+            let leaf=String(parts.last ?? "")
+            let leafKey=Data(leaf.utf8)
+            let info:(folded:String,reason:String)
+            if let cached=leafCache[leafKey] { info=cached }
+            else {
+                info=(WindowsPathSafety.comparisonFold(leaf),IncompatibleName.reason(forComponent:leaf) ?? "")
+                if leafCache.count<4096 { leafCache[leafKey]=info }
+            }
+            let key=SiblingKey(parent:parts.dropLast().joined(separator:"/"),folded:info.folded)
             if !rebuild { affected.insert(key) }
             if item.kind != "file" && item.kind != "directory" {
                 if !rebuild {
@@ -1009,8 +1023,7 @@ public final class LocalInventory {
                 }
                 continue
             }
-            let leaf = String(path.split(separator:"/").last ?? "")
-            for (index,value) in [rootID,path,key.parent,key.folded,item.kind,IncompatibleName.reason(forComponent:leaf) ?? ""].enumerated() {
+            for (index,value) in [rootID,path,key.parent,key.folded,item.kind,info.reason].enumerated() {
                 try bind(value,at:Int32(index+1),statement:insert)
             }
             guard sqlite3_step(insert)==SQLITE_DONE else { throw failure() }

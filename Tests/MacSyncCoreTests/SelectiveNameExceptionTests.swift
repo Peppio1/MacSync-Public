@@ -203,6 +203,18 @@ final class SelectiveNameExceptionTests:XCTestCase {
             let deletion=try XCTUnwrap(jobs.first{$0.relativePath=="phone/sub/photo-1.jpg" && $0.kind == .delete})
             XCTAssertFalse(try journal.deletionIsCurrent(id:deletion.id,rootID:"photos",relativePath:deletion.relativePath))
             XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-1.jpg")),Data([1]))
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:SyncActivityLog(path:path),mappings:[map],minimumStableAge:0)
+            let result=try worker.runCycle(enabled:true)
+            XCTAssertEqual(result.failed,0)
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([101,102]))
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/new.jpg")),Data([103]))
+            // Atomic replacement is a different identity. Keep it pending,
+            // not an authorization to overwrite a retained safety copy.
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-2.jpg")),Data([2]))
+            XCTAssertTrue(try journal.pending(limit:100).contains{$0.relativePath=="phone/sub/photo-2.jpg" && $0.kind == .upsert})
+            XCTAssertFalse(try journal.deletionIsCurrent(id:deletion.id,rootID:deletion.rootID,relativePath:deletion.relativePath))
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-1.jpg")),Data([1]))
         }
     }
 
@@ -256,6 +268,46 @@ final class SelectiveNameExceptionTests:XCTestCase {
             XCTAssertTrue(try journal.deletionIsCurrent(id:delete.id,rootID:delete.rootID,relativePath:delete.relativePath))
             // Resolution does not perform any filesystem deletion.
             XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+        }
+    }
+
+    func testNameValidationCacheMatchesUncachedRules()throws {
+        var cache=WindowsPathSafety.ComponentValidationCache()
+        let paths=["","a","a/b.jpg","a//b","a/","/a","a/.","a/..","a/CON.txt","a/COM¹.txt",
+            "a/CoN","a/leaf.","a/leaf ","a/leaf?","a/.macsync-stage","a/é.jpg","a/e\u{301}.jpg",
+            "a/\u{1}","a/x:y","a/x\\y",String(repeating:"x",count:256)]
+        for path in paths+paths {
+            XCTAssertEqual(cache.validPath(path),WindowsPathSafety.validRelativePath(path),path)
+        }
+        for n in 0..<4200 {
+            let path="folder-\(n)/photo.jpg"
+            XCTAssertEqual(cache.validPath(path),WindowsPathSafety.validRelativePath(path))
+        }
+        for path in paths { XCTAssertEqual(cache.validPath(path),WindowsPathSafety.validRelativePath(path),path) }
+    }
+
+    func testActualDeletionAfterProvenInvalidExcursionRetainsLiteralVeto()throws {
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let original=source.appendingPathComponent("phone"),bad=source.appendingPathComponent("phone.")
+            try fm.moveItem(at:original,to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:original,eventID:1)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:2)
+            let old=try journal.pending(limit:100).filter{$0.kind == .delete}
+            XCTAssertEqual(old.count,10)
+            for job in old { XCTAssertFalse(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+            try fm.removeItem(at:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:3)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_retired_invalid WHERE path='phone.';"),1)
+            XCTAssertFalse(try journal.pending(limit:100).contains{$0.relativePath.hasPrefix("phone.")})
+            let snapshot=try journal.lineageAbsenceSnapshot(rootID:"photos")
+            let rows=try LocalScanner.scan(root:source)
+            try journal.resolveLineageMissing(rootID:"photos",rows:rows,snapshot:snapshot,shouldContinue:{true})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;"),0)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_smb_quarantine WHERE path='phone.';"),1)
+            for job in old { XCTAssertTrue(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+            XCTAssertEqual(try journal.pending(limit:100).map(\.id).sorted(),old.map(\.id).sorted())
         }
     }
 
