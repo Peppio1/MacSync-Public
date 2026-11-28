@@ -55,6 +55,10 @@ jobs:
         env:
           MACSYNC_V0192_REQUIRE_SMB: '1'
         run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionSMBTests|SourceNameLineageSMBTests|SMBV0192DeletionValidationTests'
+      - name: Verify genuine dismount and same-share remount
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
       - name: Cleanup disposable share
         if: always()
         run: bash scripts/ci/cleanup-local-samba.sh

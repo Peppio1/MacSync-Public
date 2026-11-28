@@ -2532,6 +2532,8 @@ public final class ChangeJournal {
             }
             // Bound VM work even if many expired rows are protected. Never
             // retry inside a maintenance batch after an interrupted statement.
+            guard let connection else { throw databaseFailure() }
+            let selectiveRetention=try SelectiveNameExceptionStore.retainedProofQueuePredicate(connection)
             let stmt=try prepare("""
                 DELETE FROM change_queue WHERE id IN (
                     SELECT q.id FROM queue_completion_ledger t
@@ -2549,11 +2551,11 @@ public final class ChangeJournal {
                       AND NOT EXISTS(SELECT 1 FROM upload_retry e WHERE e.job_id=q.id OR (e.scope='root' AND e.root_id=q.root_id))
                       AND NOT EXISTS(SELECT 1 FROM mirror_attempts e WHERE e.job_id=q.id)
                       AND NOT EXISTS(SELECT 1 FROM name_rectification_monitor_links e WHERE e.job_id=q.id)
+                      \(selectiveRetention)
                     ORDER BY t.job_id LIMIT ?2
                 ) AND completed=1;
                 """)
             defer {sqlite3_finalize(stmt)}
-            guard let connection else {throw databaseFailure()}
             final class Budget {
                 let deadline=ProcessInfo.processInfo.systemUptime+0.15
             }

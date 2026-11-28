@@ -209,8 +209,16 @@ public final class LocalMonitorService: @unchecked Sendable {
                         a.count == b.count ? a < b : a.count < b.count
                     }
                     var top:[String]=[]
+                    var selectedPrefixes=Set<Data>()
                     for scope in ordered {
-                        if !top.contains(where:{scope.hasPrefix($0+"/")}) { top.append(scope) }
+                        let parts=scope.split(separator:"/",omittingEmptySubsequences:false)
+                        let covered=(1..<max(1,parts.count)).contains { count in
+                            selectedPrefixes.contains(Data(parts.prefix(count).joined(separator:"/").utf8))
+                        }
+                        if !covered {
+                            top.append(scope)
+                            selectedPrefixes.insert(Data(scope.utf8))
+                        }
                     }
                     for scope in top {
                         _ = try inventory.reconcile(rootID:root.id,root:root.url,

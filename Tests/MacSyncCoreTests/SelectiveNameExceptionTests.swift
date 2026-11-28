@@ -531,6 +531,127 @@ final class SelectiveNameExceptionTests:XCTestCase {
         }
     }
 
+    func testRepeated1200AutomaticSourceOnlyBatchesWithStopResumeAndCopies()throws {
+        guard ProcessInfo.processInfo.environment["MACSYNC_SELECTIVE_BULK"]=="1" else { throw XCTSkip("Bulk selective lab opt-in") }
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            let log=try SyncActivityLog(path:path)
+            let count=1200
+            for batch in 0..<2 {
+                let name="auto-\(batch)",root=source.appendingPathComponent(name)
+                for group in 0..<30 {
+                    try fm.createDirectory(at:root.appendingPathComponent("group-\(group)"),withIntermediateDirectories:true)
+                }
+                _=try inventory.reconcile(rootID:"photos",root:source,subtree:root,eventID:UInt64(batch*3+1))
+                Thread.sleep(forTimeInterval:0.03)
+                for index in 0..<count {
+                    try Data("auto-\(batch)-\(index)".utf8).write(to:root.appendingPathComponent("group-\(index/40)/photo-\(index)?.jpg"))
+                }
+                _=try inventory.reconcile(rootID:"photos",root:source,subtree:root,eventID:UInt64(batch*3+2))
+                let rows=try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path)
+                XCTAssertEqual(rows.count,count)
+                XCTAssertTrue(rows.allSatisfy{$0.side == .source})
+                let tick=ProcessInfo.processInfo.systemUptime
+                let before=try LocalScanner.scan(root:target)
+                var progress=0
+                let first=try NameRectification.executeLocal(items:rows,roots:["photos":source.path],journal:journal,log:log,
+                    onProgress:{done,_ in progress=done},shouldContinue:{batch==0 || progress<600})
+                if batch==1 {
+                    XCTAssertTrue(first.cancelled)
+                    XCTAssertEqual(first.sourceRenamed,600)
+                    let reopened=try ChangeJournal(path:path)
+                    _=try inventory.reconcile(rootID:"photos",root:source,subtree:root,eventID:UInt64(batch*3+2))
+                    let remaining=try NameRectification.localMaintenanceRows(
+                        inventory.incompatibleNames(rootID:"photos",sourcePath:source.path),journal:reopened)
+                    XCTAssertEqual(remaining.count,600)
+                    let resumed=try NameRectification.executeLocal(items:remaining,roots:["photos":source.path],journal:reopened,log:log)
+                    XCTAssertEqual(resumed.sourceRenamed,600)
+                    XCTAssertEqual(resumed.failed,0)
+                } else { XCTAssertEqual(first.sourceRenamed,count) }
+                XCTAssertEqual(first.failed,0)
+                let rectificationSeconds=ProcessInfo.processInfo.systemUptime-tick
+                XCTAssertFalse(try journal.hasPendingNameRectification())
+                XCTAssertEqual(try LocalScanner.scan(root:target),before)
+                _=try inventory.reconcile(rootID:"photos",root:source,subtree:root,eventID:UInt64(batch*3+3))
+                XCTAssertTrue(try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path).isEmpty)
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM change_queue WHERE completed=0 AND kind='delete';"),0)
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM change_queue WHERE completed=0 AND kind='upsert';"),1231)
+                let copyTick=ProcessInfo.processInfo.systemUptime
+                let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0)
+                let result=try worker.runCycle(enabled:true)
+                XCTAssertEqual(result.copied,1231)
+                XCTAssertEqual(result.failed,0)
+                XCTAssertTrue(try journal.pending(limit:10000).isEmpty)
+                for index in 0..<count {
+                    let relative="\(name)/group-\(index/40)/photo-\(index)-.jpg"
+                    let expected=Data("auto-\(batch)-\(index)".utf8)
+                    XCTAssertEqual(try Data(contentsOf:source.appendingPathComponent(relative)),expected)
+                    XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent(relative)),expected)
+                }
+                let report=try ArchiveAudit(journal:journal,mappings:[map]).run(mode:.quick,repair:true)
+                XCTAssertEqual(report.bytesRead,0)
+                XCTAssertEqual(report.queuedRepairs,0)
+                XCTAssertTrue(try journal.pending().isEmpty)
+                print("SELECTIVE_AUTO_SOURCE_ONLY batch=\(batch+1) corrected=\(count) rectification_seconds=\(rectificationSeconds) sync_audit_seconds=\(ProcessInfo.processInfo.systemUptime-copyTick)")
+            }
+        }
+    }
+
+    func testInterruptedCorrectedPublicationKeepsOldCopyUntilRecovery()throws {
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let original=source.appendingPathComponent("phone"),bad=source.appendingPathComponent("phone."),
+                corrected=source.appendingPathComponent("corrected")
+            try fm.moveItem(at:original,to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:original,eventID:1)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:2)
+            try fm.moveItem(at:bad,to:corrected)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:3)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:corrected,eventID:4)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            let log=try SyncActivityLog(path:path)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0)
+            worker.checkpoint={phase,url in
+                if phase == .afterPublish && url.lastPathComponent=="photo-0.jpg" { throw MountedCopyError.copyFailed(5) }
+            }
+            _=try worker.runCycle(enabled:true)
+            XCTAssertTrue(try journal.pending(limit:100).contains{$0.relativePath=="corrected/sub/photo-0.jpg" && $0.kind == .upsert})
+            XCTAssertGreaterThan(try scalar(path,"SELECT COUNT(*) FROM publication_intents;"),0)
+            let old=try journal.pending(limit:100).filter{$0.kind == .delete}
+            XCTAssertEqual(old.count,10)
+            _=try ArchiveAudit(journal:journal,mappings:[map]).run(mode:.quick,repair:true)
+            for job in old { XCTAssertFalse(try journal.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+            let reopened=try ChangeJournal(path:path)
+            let recovery=try MountedFolderCopyWorker(journal:reopened,log:log,mappings:[map],minimumStableAge:0,
+                now:{Date().addingTimeInterval(86400)})
+            _=try recovery.runCycle(enabled:true)
+            XCTAssertFalse(try reopened.pending(limit:100).contains{$0.kind == .upsert})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM publication_intents;"),0)
+            _=try ArchiveAudit(journal:reopened,mappings:[map]).run(mode:.quick,repair:true)
+            for job in old { XCTAssertTrue(try reopened.deletionIsCurrent(id:job.id,rootID:job.rootID,relativePath:job.relativePath)) }
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("corrected/sub/photo-0.jpg")),Data([0]))
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+        }
+    }
+
+    func testObsoleteInvalidJobMarkerIsRemovedWithoutDroppingGuard()throws {
+        try lab { source,_,path,inventory,journal in
+            let file=source.appendingPathComponent("new?.jpg")
+            Thread.sleep(forTimeInterval:0.03)
+            try Data([1]).write(to:file)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:file,eventID:1)
+            let old=try XCTUnwrap(try journal.pending().first{$0.relativePath=="new?.jpg"})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(old.id);"),1)
+            try Data([1,2]).write(to:file)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:file,eventID:2)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(old.id);"),0)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='new?.jpg';"),1)
+            XCTAssertGreaterThan(try scalar(path,"SELECT COUNT(*) FROM selective_name_guard WHERE path='new?.jpg';"),0)
+        }
+    }
+
     func testNewInvalidAndRollbackRetainEvidenceWithoutAssumingRemoteAbsence()throws {
         try lab { source,_,path,inventory,journal in
             let fm=FileManager.default
