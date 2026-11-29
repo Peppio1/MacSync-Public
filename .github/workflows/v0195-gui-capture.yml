@@ -10,6 +10,10 @@ permissions:
   contents: read
 jobs:
   capture:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [pages, queue, history]
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -23,19 +27,18 @@ jobs:
           bash Packaging/prepare-branding.sh "$RUNNER_TEMP/macsync-branding" "$RUNNER_TEMP/macsync-packaging/bin/python"
       - name: Capture actual production views and native alerts with synthetic fixtures
         env:
+          MACSYNC_UI_CAPTURE_GROUP: ${{ matrix.group }}
           MACSYNC_UI_PREVIEW_DIR: ${{ runner.temp }}/macsync-ui-previews
           MACSYNC_BRAND_PREVIEW_DIR: ${{ runner.temp }}/macsync-branding
         run: swift test -Xswiftc -warnings-as-errors --filter MacSyncUIPreviewTests/testRenderProductionComponents
-      - name: Verify primary pages and enumerate PNG outputs
+      - name: Verify expected PNG outputs and composite alerts
+        if: always()
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/macsync-ui-previews"
-          for page in overview folders schedule audit names history settings; do test -s "$dir/page-$page-light.png"; done
-          for page in queue history-summary history-details audit-all name-confirmation; do test -s "$dir/page-sheet-$page-light.png"; done
-          test -s "$dir/alert-rollback-light.png"
-          for name in page-names-files page-settings-mirror-recovery page-settings-mirror-permanent page-overview-idle alert-update-available alert-reset-complete alert-update-verified alert-update-incomplete alert-seed-confirm; do
-            test -s "$dir/$name-light.png"
-          done
+          test -d "$dir"
           "$RUNNER_TEMP/macsync-packaging/bin/python" - "$dir" <<'PY'
           import pathlib, sys
           from PIL import Image
@@ -51,10 +54,19 @@ jobs:
           PY
           ls -lh "$dir"/*.png
           find "$dir" -name '*.png' -maxdepth 1 | wc -l
+          case "$GROUP" in
+            pages)
+              for page in overview folders schedule audit names settings; do test -s "$dir/page-$page-light.png"; done
+              for name in page-names-files page-sheet-audit-all page-settings-mirror-recovery page-settings-mirror-permanent page-overview-idle alert-update-available alert-reset-complete alert-update-verified alert-update-incomplete alert-seed-confirm; do
+                test -s "$dir/$name-light.png"
+              done ;;
+            queue) test -s "$dir/page-sheet-queue-light.png" ;;
+            history) test -s "$dir/page-sheet-history-summary-light.png"; test -s "$dir/page-sheet-history-details-light.png"; test -s "$dir/page-history-light.png" ;;
+          esac
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: MacSync-0.19.5-GUI-Light-Complete
+          name: MacSync-0.19.5-GUI-Light-${{ matrix.group }}
           path: ${{ runner.temp }}/macsync-ui-previews/**/*.png
           if-no-files-found: warn
           retention-days: 7

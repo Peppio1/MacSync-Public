@@ -99,8 +99,10 @@ final class MacSyncUIPreviewTests: XCTestCase {
             throw XCTSkip("UI artifact rendering is opt-in via MACSYNC_UI_PREVIEW_DIR")
         }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let group=ProcessInfo.processInfo.environment["MACSYNC_UI_CAPTURE_GROUP"] ?? "all"
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if group == "all" || group == "pages" {
             // Actual production technical sheet, seeded through the real paginated reader.
             let fixtureDir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at:fixtureDir,withIntermediateDirectories:true)
@@ -392,13 +394,18 @@ final class MacSyncUIPreviewTests: XCTestCase {
         confirmation.addButton(withTitle: "Annulla")
                 try Self.captureAlert(confirmation,name:"alert-seed-confirm-light",directory:directory)
             }
+            }
             for scheme in [ColorScheme.light] {
                 let suffix = scheme == .dark ? "dark" : "light"
+                if group == "all" || group == "pages" {
                 try await Self.render(folderExample, name: "folders-\(suffix)", scheme: scheme, directory: directory)
                 try await Self.render(summaryExample, name: "summary-\(suffix)", scheme: scheme, directory: directory)
                 try await Self.render(auditExample, name: "audit-\(suffix)", scheme: scheme, directory: directory)
                 try await Self.render(scheduleExample, name: "schedule-\(suffix)", scheme: scheme, directory: directory)
+                }
                 for page in MacSyncPage.allCases {
+                    if group == "pages" && page == .history { continue }
+                    if (group == "queue" || group == "history") && page != .history { continue }
                     let runtime = MacSyncRuntime(previewOnly: true)
                     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -435,10 +442,25 @@ final class MacSyncUIPreviewTests: XCTestCase {
                     runtime.copy.populateScreenshotFixture(page: page, entries: try log.recent(), cycle: try history.cycles(limit: 1).first, lastAudit: lastAudit)
                     runtime.copy.useScreenshotDatabase(db)
                     if page == .history {
-                        let j=try ChangeJournal(path:db)
-                        for (root,file,kind) in [("photo-uploads","Samsung_A57/Display.psd",ChangeKind.upsert),("photo-editing","iPhone_15/IMG_0042.dng",.upsert),("photo-uploads","Old/IMG_0001.jpg",.delete)] {
-                            _=try j.enqueue(rootID:root,relativePath:file,kind:kind)
+                        // The production queue query joins file_inventory, which
+                        // ChangeJournal alone does not create. Seed the real
+                        // inventory schema and representative files first.
+                        let inventory=try LocalInventory(path:db)
+                        for (root,file) in [("photo-uploads","Samsung_A57/Display.psd"),("photo-editing","iPhone_15/IMG_0042.dng")] {
+                            let source=scratch.appendingPathComponent(root).resolvingSymlinksInPath()
+                            let url=source.appendingPathComponent(file)
+                            try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+                            try Data("fixture".utf8).write(to:url)
+                            _=try inventory.reconcile(rootID:root,root:source)
                         }
+                        let j=try ChangeJournal(path:db)
+                        _=try j.enqueue(rootID:"photo-uploads",relativePath:"Old/IMG_0001.jpg",kind:.delete)
+                        if group == "queue" || group == "all" {
+                            let readOnlyQueue=try ChangeJournal(path:db,readOnly:true).queuePreview()
+                            XCTAssertFalse(readOnlyQueue.rows.isEmpty,"Fixture queue query returned no rows")
+                            print("GUI_QUEUE_FIXTURE rows=\(readOnlyQueue.rows.count)")
+                        }
+
                         for (index,job) in try j.pending().enumerated() {
                             let kind:SyncEventKind = index==0 ? .newFile : (index==1 ? .updatedFile : .deleted)
                             try history.append(cycleID:"demo-cycle",event:SyncCycleEvent(kind:kind,job:job,mapping:nil,bytes:52000000,seconds:4,detail:"Operazione dimostrativa"))
@@ -449,12 +471,23 @@ final class MacSyncUIPreviewTests: XCTestCase {
                             }
                         }
                         runtime.model.pendingCount=try j.pending().count
-                        try await Self.render(QueuePreviewSheet(copy:runtime.copy,model:runtime.model).allowsHitTesting(false),
-                            name:"page-sheet-queue-light",scheme:scheme,directory:directory,width:1020,height:720)
-                        try await Self.render(SyncHistorySheet(copy:runtime.copy,model:runtime.model,initialMetric:nil).allowsHitTesting(false),
-                            name:"page-sheet-history-summary-light",scheme:scheme,directory:directory,width:850,height:730)
-                        try await Self.render(HistoryDetailsSheet(copy:runtime.copy,model:runtime.model,metric:.new,cycleID:"demo-cycle",sessionID:nil,roots:["photo-uploads","photo-editing"]).allowsHitTesting(false),
-                            name:"page-sheet-history-details-light",scheme:scheme,directory:directory,width:1000,height:540)
+                        if group == "all" || group == "queue" {
+                            try await Self.render(QueuePreviewSheet(copy:runtime.copy,model:runtime.model).allowsHitTesting(false),
+                                name:"page-sheet-queue-light",scheme:scheme,directory:directory,width:1020,height:720)
+                        }
+                        if group == "all" || group == "history" {
+                            try await Self.render(SyncHistorySheet(copy:runtime.copy,model:runtime.model,initialMetric:nil).allowsHitTesting(false),
+                                name:"page-sheet-history-summary-light",scheme:scheme,directory:directory,width:850,height:730)
+                            for metric in HistoryMetric.allCases {
+                                do {
+                                    try await Self.render(HistoryDetailsSheet(copy:runtime.copy,model:runtime.model,metric:metric,cycleID:"demo-cycle",sessionID:nil,roots:["photo-uploads","photo-editing"]).allowsHitTesting(false),
+                                        name:metric == .new ? "page-sheet-history-details-light" : "page-sheet-history-details-"+metric.rawValue+"-light",scheme:scheme,directory:directory,width:1000,height:540)
+                                } catch {
+                                    XCTFail("Capture \(metric.rawValue): \(error)")
+                                }
+                            }
+                        }
+                        if group == "queue" { continue }
                     }
                     if page == .names {
                         let panel=IncompatibleNamesPanel(copy:runtime.copy,model:runtime.model,runtime:runtime,previewDirectories:false)

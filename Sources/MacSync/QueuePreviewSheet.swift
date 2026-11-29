@@ -128,6 +128,7 @@ struct QueuePreviewSheet: View {
                     }
                 } catch {
                     guard !Task.isCancelled,request==wanted else { return }
+                    if ScreenshotLoadProbe.expected=="queue" { print("GUI_QUEUE_QUERY_ERROR \(error)") }
                     warning="Coda temporaneamente non disponibile; ultimo elenco conservato."
                 }
                 do { try await Task.sleep(nanoseconds:3_000_000_000) } catch { return }
