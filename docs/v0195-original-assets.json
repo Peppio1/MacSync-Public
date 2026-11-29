@@ -1,0 +1,42 @@
+{
+  "appcast.xml": {
+    "id": 809786000,
+    "digest": "sha256:35448bdb42f3986b3bbbf6826b03fb6c48eeb7f51cc8c6dfd38dee3fe6f91c16",
+    "size": 1718
+  },
+  "build-provenance.txt": {
+    "id": 809785999,
+    "digest": "sha256:604e62f9bf12b875f4008e8704f96ced37953fc7888a3de41227fc7140586225",
+    "size": 79
+  },
+  "MacSync-v0.19.5-macOS-universal.dmg": {
+    "id": 809785965,
+    "digest": "sha256:504db99c5eb29d098b7f4b4b58109adfe3e8b613f28318c86fba8a0013affcb2",
+    "size": 86520215
+  },
+  "MacSync-v0.19.5-macOS-universal.dmg.sha256": {
+    "id": 809785962,
+    "digest": "sha256:76d8e567197626ea67a63e23b5c1192e152eb2762e4af20d828e5c794c3ebcbf",
+    "size": 102
+  },
+  "MacSync-v0.19.5-macOS-universal.zip": {
+    "id": 809785954,
+    "digest": "sha256:83a33095496c1b0789d11fd052aceb84a401750ccfa3bea9667ca6f25687d4d2",
+    "size": 76844080
+  },
+  "MacSync-v0.19.5-macOS-universal.zip.edsignature": {
+    "id": 809785960,
+    "digest": "sha256:034c718ac6932fb7bcbe33c622cf00dc60ba40618bc6e7a132b0bf700cd5759f",
+    "size": 89
+  },
+  "MacSync-v0.19.5-macOS-universal.zip.sha256": {
+    "id": 809785961,
+    "digest": "sha256:ca026990bbec3bcf8e119ea110ee74b88055982928aa47ffe31a196f60a41ab2",
+    "size": 102
+  },
+  "SHA256SUMS": {
+    "id": 809786001,
+    "digest": "sha256:329f8812d80efaa339b53155fe8504dd33051ef1743df8bafee029b1daafd7cf",
+    "size": 483
+  }
+}

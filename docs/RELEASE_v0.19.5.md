@@ -2,11 +2,12 @@
 
 ## Novità per l'utente
 
-- Rettifica dei nomi incompatibili esclusivamente nelle sorgenti locali, senza rinominare direttamente sul server.
-- Riconciliazione delle operazioni pendenti e delle vecchie denominazioni con controlli selettivi di sicurezza.
-- Verifica archivio Quick e Intelligent: riduzione dei controlli ridondanti e conservazione delle protezioni delle copie e delle cancellazioni.
-- Coda di sincronizzazione con percorsi suddivisi per sorgente, cartella e file.
-- Conferma prima del ripristino alla versione 0.19.4, con backup preventivo e conservazione dell’archivio.
+- Nuovo sistema selettivo di gestione delle rinomine e dei nomi incompatibili.
+- Migliorata la risoluzione delle operazioni pendenti, delle copie non necessarie e delle eliminazioni già soddisfatte.
+- Rafforzate le protezioni durante le riconnessioni SMB e le verifiche archivio.
+- Introdotta la manutenzione automatica e la compattazione protetta del database SQLite.
+- Estesa la diagnostica con informazioni sulle dimensioni e sui conteggi del database.
+- Migliorata la leggibilità dei percorsi nella coda e rafforzata la sicurezza del rollback.
 
 ## Installazione e sicurezza
 

@@ -1,0 +1,133 @@
+name: Correct v0.19.5 release notes and signed feed only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/correct-v0195-changelog.yml']
+permissions:
+  contents: read
+concurrency:
+  group: macsync-publish-v0195
+  cancel-in-progress: false
+env:
+  TAG: v0.19.5
+  RELEASE_ID: '462646475'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  sign:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[correct-v0195-notes]')
+    runs-on: macos-15
+    timeout-minutes: 10
+    environment: macsync-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Pin existing public release and prepare official signing utility
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = Peppio1/MacSync-Public
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          python3 scripts/ci/v0195-notes-metadata.py check-original release.json
+          mkdir original revised
+          gh release download "$TAG" --pattern appcast.xml --pattern SHA256SUMS --dir original
+          python3 scripts/ci/v0195-notes-metadata.py prepare original revised
+          bash Packaging/prepare-release-signing.sh
+      - name: Re-sign only the appcast and verify old and new signatures
+        env:
+          MACSYNC_SPARKLE_PRIVATE_KEY: ${{ secrets.MACSYNC_SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          swift Packaging/verify-release-key.swift
+          sign="$(cat "$RUNNER_TEMP/macsync-release-signing/tool-path")"
+          printf '%s\n' "$MACSYNC_SPARKLE_PRIVATE_KEY" | "$sign" -f - --verify original/appcast.xml
+          printf '%s\n' "$MACSYNC_SPARKLE_PRIVATE_KEY" | "$sign" -f - revised/appcast.xml >/dev/null
+          printf '%s\n' "$MACSYNC_SPARKLE_PRIVATE_KEY" | "$sign" -f - --verify revised/appcast.xml
+          python3 scripts/ci/v0195-notes-metadata.py finalize original revised
+      - uses: actions/upload-artifact@v6
+        with:
+          name: v0195-metadata-only-signed
+          path: revised/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: v0195-metadata-only-signed
+          path: revised
+      - name: Verify unchanged metadata and safely replace only feed and checksum list
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          python3 scripts/ci/v0195-notes-metadata.py check-original release.json
+          mkdir original
+          gh release download "$TAG" --pattern appcast.xml --pattern SHA256SUMS --dir original
+          python3 scripts/ci/v0195-notes-metadata.py check-revised original revised
+          # Stage before touching the live feed. Retain the old assets until
+          # the new public feed, checksum list and release body are verified.
+          cp revised/appcast.xml "appcast-next-$GITHUB_RUN_ID.xml"
+          cp revised/SHA256SUMS "SHA256SUMS-next-$GITHUB_RUN_ID"
+          gh release upload "$TAG" "appcast-next-$GITHUB_RUN_ID.xml" "SHA256SUMS-next-$GITHUB_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > staged.json
+          newfeed="$(jq -er --arg n "appcast-next-$GITHUB_RUN_ID.xml" '.assets[]|select(.name==$n)|.id' staged.json)"
+          newsums="$(jq -er --arg n "SHA256SUMS-next-$GITHUB_RUN_ID" '.assets[]|select(.name==$n)|.id' staged.json)"
+          for pair in "$newfeed:revised/appcast.xml" "$newsums:revised/SHA256SUMS"; do
+            asset="${pair%%:*}"; file="${pair#*:}"
+            digest="$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --argjson id "$asset" --arg digest "sha256:$digest" 'any(.assets[]; .id==$id and .digest==$digest)' staged.json
+          done
+          rename() { gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$1" -f "name=$2" >/dev/null; }
+          oldfeed=809786000
+          oldsums=809786001
+          oldfeedname="appcast-backup-$GITHUB_RUN_ID.xml"
+          oldsumsname="SHA256SUMS-backup-$GITHUB_RUN_ID"
+          jq -r .body release.json > original/body.md
+          movedfeed=0; movedsums=0; livefeed=0; livesums=0; bodychanged=0; committed=0
+          recover() {
+            rc=$?
+            if [[ "$committed" = 0 ]]; then
+              set +e
+              if [[ "$livefeed" = 1 ]]; then rename "$newfeed" "appcast-next-$GITHUB_RUN_ID.xml"; fi
+              if [[ "$livesums" = 1 ]]; then rename "$newsums" "SHA256SUMS-next-$GITHUB_RUN_ID"; fi
+              if [[ "$movedfeed" = 1 ]]; then rename "$oldfeed" appcast.xml; fi
+              if [[ "$movedsums" = 1 ]]; then rename "$oldsums" SHA256SUMS; fi
+              if [[ "$bodychanged" = 1 ]]; then gh release edit "$TAG" --notes-file original/body.md; fi
+            fi
+            exit "$rc"
+          }
+          trap recover EXIT
+          rename "$oldsums" "$oldsumsname"; movedsums=1
+          rename "$newsums" SHA256SUMS; livesums=1
+          rename "$oldfeed" "$oldfeedname"; movedfeed=1
+          rename "$newfeed" appcast.xml; livefeed=1
+          gh release edit "$TAG" --notes-file docs/RELEASE_v0.19.5.md
+          bodychanged=1
+          mkdir public
+          for n in appcast.xml SHA256SUMS; do
+            curl --fail --location --silent --show-error --retry 4 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$n" -o "public/$n"
+            cmp "public/$n" "revised/$n"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > final.json
+          python3 scripts/ci/v0195-notes-metadata.py check-final final.json revised
+          committed=1
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$oldfeed"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$oldsums"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > final.json
+          python3 scripts/ci/v0195-notes-metadata.py check-final final.json revised
+          test "$(jq '.assets|length' final.json)" = 8
+          echo "Corrected user changelog and signed feed verified. ZIP, DMG, archive signature and provenance unchanged."
