@@ -93,12 +93,13 @@ final class MacSyncUIPreviewTests: XCTestCase {
         print("Synthetic UI heartbeat max: \(maxDelay) seconds")
     }
 
+    @MainActor
     func testRenderProductionComponents() async throws {
         guard let path = ProcessInfo.processInfo.environment["MACSYNC_UI_PREVIEW_DIR"], !path.isEmpty else {
             throw XCTSkip("UI artifact rendering is opt-in via MACSYNC_UI_PREVIEW_DIR")
         }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
-        try await MainActor.run {
+        do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             // Actual production technical sheet, seeded through the real paginated reader.
             let fixtureDir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -121,7 +122,7 @@ final class MacSyncUIPreviewTests: XCTestCase {
             try log.record(level:.info,rootID:"app",action:"cycle",message:"Ciclo parziale: 10 copie, 1 errore, 1 rimandata")
             let rows=try SyncActivityLog(path:fixtureDB,readOnly:true).technicalPage()
             let fixtureRuntime=MacSyncRuntime(previewOnly:true)
-            try Self.render(TechnicalLogSheet(copy:fixtureRuntime.copy,fixtureRows:rows).allowsHitTesting(false),name:"page-technical-light",scheme:.light,directory:directory,width:1180,height:820)
+            try await Self.render(TechnicalLogSheet(copy:fixtureRuntime.copy,fixtureRows:rows).allowsHitTesting(false),name:"page-technical-light",scheme:.light,directory:directory,width:1180,height:820)
             try Self.captureAlert(RollbackConfirmation.make(installed:"0.19.5",previous:"0.19.4"),name:"alert-rollback-light",directory:directory)
             do {
                 
@@ -346,12 +347,57 @@ final class MacSyncUIPreviewTests: XCTestCase {
         alert.accessoryView=stack
                 try Self.captureAlert(alert,name:"alert-name-auto-light",directory:directory)
             }
+            do {
+                let installed="0.19.4",candidate="v0.19.5"
+                let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "È disponibile un aggiornamento"
+        let notes=["Motore di sincronizzazione aggiornato","Migliorata la gestione dei nomi incompatibili"]
+        let changes=notes.isEmpty ? "Riepilogo delle novità non disponibile." : notes.map{"• "+$0}.joined(separator:"\n")
+        alert.informativeText = "MacSync v\(installed) → \(candidate)\n\nNovità per l’utente\n" + changes +
+            "\n\nLe note sono informative. Premendo Aggiorna, MacSync fermerà le operazioni in sicurezza e creerà un backup verificato; Sparkle verificherà l’aggiornamento e chiederà conferma per l’installazione. Premendo Annulla, MacSync continuerà a funzionare normalmente."
+        alert.addButton(withTitle: "Aggiorna")
+        let cancel=alert.addButton(withTitle: "Annulla")
+        cancel.keyEquivalent="\u{1b}"
+                try Self.captureAlert(alert,name:"alert-update-available-light",directory:directory)
+            }
+            do {
+                let alert=NSAlert()
+            alert.messageText="Azzeramento completato"
+            alert.informativeText="I precedenti dati interni (configurazione, database, coda, registri, inventari e backup interni) sono stati eliminati e verificati. MacSync ha creato un archivio nuovo. I file nelle cartelle sincronizzate e le voci del Portachiavi non sono stati modificati."
+            alert.addButton(withTitle:"Continua")
+                try Self.captureAlert(alert,name:"alert-reset-complete-light",directory:directory)
+            }
+            for successful in [true,false] {
+                let alert = NSAlert()
+        alert.messageText = successful ? "Aggiornamento verificato" : "Aggiornamento non completato"
+        alert.informativeText = "Archivio e copia precedente verificati.\nBackup: " + "/Example/MacSync/Backup" +
+            "\n\nCopie automatiche, cancellazioni e verifiche pianificate restano disattivate. Controlla le impostazioni e riabilitale esplicitamente."
+        alert.addButton(withTitle: "Continua")
+        alert.addButton(withTitle: "Apri backup ed esci")
+                try Self.captureAlert(alert,name:successful ? "alert-update-verified-light" : "alert-update-incomplete-light",directory:directory)
+            }
+            do {
+                let count=24
+                let confirmation = NSAlert()
+        confirmation.alertStyle = .warning
+        confirmation.messageText = "Confermare \(count) file già identici?"
+        confirmation.informativeText = """
+        I file verificati con SHA-256 verranno contrassegnati come completati
+        SOLTANTO nella coda locale SQLite, dopo un nuovo controllo dello stato
+        dei file. Nessun contenuto verrà modificato in Sorgente o Destinazione.
+        I file diversi o non verificabili rimarranno da sincronizzare.
+        """
+        confirmation.addButton(withTitle: "Conferma allineamento SQLite")
+        confirmation.addButton(withTitle: "Annulla")
+                try Self.captureAlert(confirmation,name:"alert-seed-confirm-light",directory:directory)
+            }
             for scheme in [ColorScheme.light] {
                 let suffix = scheme == .dark ? "dark" : "light"
-                try Self.render(folderExample, name: "folders-\(suffix)", scheme: scheme, directory: directory)
-                try Self.render(summaryExample, name: "summary-\(suffix)", scheme: scheme, directory: directory)
-                try Self.render(auditExample, name: "audit-\(suffix)", scheme: scheme, directory: directory)
-                try Self.render(scheduleExample, name: "schedule-\(suffix)", scheme: scheme, directory: directory)
+                try await Self.render(folderExample, name: "folders-\(suffix)", scheme: scheme, directory: directory)
+                try await Self.render(summaryExample, name: "summary-\(suffix)", scheme: scheme, directory: directory)
+                try await Self.render(auditExample, name: "audit-\(suffix)", scheme: scheme, directory: directory)
+                try await Self.render(scheduleExample, name: "schedule-\(suffix)", scheme: scheme, directory: directory)
                 for page in MacSyncPage.allCases {
                     let runtime = MacSyncRuntime(previewOnly: true)
                     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -393,50 +439,78 @@ final class MacSyncUIPreviewTests: XCTestCase {
                         for (root,file,kind) in [("photo-uploads","Samsung_A57/Display.psd",ChangeKind.upsert),("photo-editing","iPhone_15/IMG_0042.dng",.upsert),("photo-uploads","Old/IMG_0001.jpg",.delete)] {
                             _=try j.enqueue(rootID:root,relativePath:file,kind:kind)
                         }
-                        if let job=try j.pending().first {
-                            try history.append(cycleID:"demo-cycle",event:SyncCycleEvent(kind:.newFile,job:job,mapping:nil,bytes:52000000,detail:"Copia dimostrativa"))
+                        for (index,job) in try j.pending().enumerated() {
+                            let kind:SyncEventKind = index==0 ? .newFile : (index==1 ? .updatedFile : .deleted)
+                            try history.append(cycleID:"demo-cycle",event:SyncCycleEvent(kind:kind,job:job,mapping:nil,bytes:52000000,seconds:4,detail:"Operazione dimostrativa"))
                         }
-                        try Self.render(QueuePreviewSheet(copy:runtime.copy,model:runtime.model).allowsHitTesting(false),
+                        if let job=try j.pending().first {
+                            for kind in [SyncEventKind.recovered,.deferred,.failed,.directoryCreated,.directoryRemoved,.recoveryExpired,.backupCopy,.stageCopy] {
+                                try history.append(cycleID:"demo-cycle",event:SyncCycleEvent(kind:kind,job:job,mapping:nil,bytes:25000000,seconds:2,detail:"Evento dimostrativo"))
+                            }
+                        }
+                        runtime.model.pendingCount=try j.pending().count
+                        try await Self.render(QueuePreviewSheet(copy:runtime.copy,model:runtime.model).allowsHitTesting(false),
                             name:"page-sheet-queue-light",scheme:scheme,directory:directory,width:1020,height:720)
-                        try Self.render(SyncHistorySheet(copy:runtime.copy,model:runtime.model,initialMetric:nil).allowsHitTesting(false),
+                        try await Self.render(SyncHistorySheet(copy:runtime.copy,model:runtime.model,initialMetric:nil).allowsHitTesting(false),
                             name:"page-sheet-history-summary-light",scheme:scheme,directory:directory,width:850,height:730)
-                        try Self.render(HistoryDetailsSheet(copy:runtime.copy,model:runtime.model,metric:.new,cycleID:"demo-cycle",sessionID:nil,roots:["photo-uploads","photo-editing"]).allowsHitTesting(false),
+                        try await Self.render(HistoryDetailsSheet(copy:runtime.copy,model:runtime.model,metric:.new,cycleID:"demo-cycle",sessionID:nil,roots:["photo-uploads","photo-editing"]).allowsHitTesting(false),
                             name:"page-sheet-history-details-light",scheme:scheme,directory:directory,width:1000,height:540)
                     }
                     if page == .names {
                         let panel=IncompatibleNamesPanel(copy:runtime.copy,model:runtime.model,runtime:runtime,previewDirectories:false)
-                        try Self.render(panel.allowsHitTesting(false),name:"page-names-files-light",scheme:scheme,directory:directory,width:1180,height:820)
-                        try Self.render(panel.confirmationContent(NameConfirmation(items:runtime.copy.incompatibleNames)).allowsHitTesting(false),
+                        try await Self.render(panel.allowsHitTesting(false),name:"page-names-files-light",scheme:scheme,directory:directory,width:1180,height:820)
+                        try await Self.render(panel.confirmationContent(NameConfirmation(items:runtime.copy.incompatibleNames)).allowsHitTesting(false),
                             name:"page-sheet-name-confirmation-light",scheme:scheme,directory:directory,width:650,height:500)
                     }
                     if page == .overview {
                         let live=MacSyncRuntime(previewOnly:true)
                         live.copy.populateScreenshotFixture(page:.overview,entries:try log.recent(),cycle:try history.cycles(limit:1).first)
                         let liveScreen=MacSyncConfigurationView(model:live.model,copy:live.copy,runtime:live,settings:live.settings,destinations:live.destinations,initialPage:.overview,previewScheme:.light)
-                        try Self.render(liveScreen.allowsHitTesting(false),name:"page-overview-sync-light",scheme:scheme,directory:directory,width:1180,height:820)
-                        try Self.render(MacSyncStatusMenu(model:live.model,copy:live.copy,runtime:live).allowsHitTesting(false),
+                        try await Self.render(liveScreen.allowsHitTesting(false),name:"page-overview-sync-light",scheme:scheme,directory:directory,width:1180,height:820)
+                        try await Self.render(MacSyncStatusMenu(model:live.model,copy:live.copy,runtime:live).allowsHitTesting(false),
                             name:"page-menu-bar-light",scheme:scheme,directory:directory,width:255,height:250)
                     }
                     let screen = MacSyncConfigurationView(model: runtime.model, copy: runtime.copy, runtime: runtime, settings: runtime.settings, destinations: runtime.destinations, initialPage: page, previewScheme: scheme)
                         .allowsHitTesting(false)
-                    try Self.render(screen, name: "page-\(pageKey(page))-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
+                    try await Self.render(screen, name: "page-\(pageKey(page))-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
                     if [.settings,.folders,.schedule,.overview].contains(page) {
-                        try Self.render(screen,name:"page-tall-\(pageKey(page))-\(suffix)",scheme:scheme,directory:directory,width:1180,height:1400)
+                        try await Self.render(screen,name:"page-tall-\(pageKey(page))-\(suffix)",scheme:scheme,directory:directory,width:1180,height:1400)
+                    }
+                    if page == .settings {
+                        for recovery in [true,false] {
+                            runtime.copy.populateMirrorScreenshot(recovery:recovery)
+                            let variant=MacSyncConfigurationView(model:runtime.model,copy:runtime.copy,runtime:runtime,settings:runtime.settings,destinations:runtime.destinations,initialPage:page,previewScheme:scheme).allowsHitTesting(false)
+                            try await Self.render(variant,name:recovery ? "page-settings-mirror-recovery-light" : "page-settings-mirror-permanent-light",scheme:scheme,directory:directory,width:1180,height:1500)
+                        }
+                    }
+                    if page == .schedule {
+                        for frequency in [SyncSchedule.Frequency.hours,.daily,.weekly] {
+                            var plan=runtime.settings.schedule
+                            plan.frequency=frequency
+                            runtime.settings.schedule=plan
+                            let variant=MacSyncConfigurationView(model:runtime.model,copy:runtime.copy,runtime:runtime,settings:runtime.settings,destinations:runtime.destinations,initialPage:page,previewScheme:scheme).allowsHitTesting(false)
+                            try await Self.render(variant,name:"page-schedule-"+String(describing:frequency)+"-light",scheme:scheme,directory:directory,width:1180,height:820)
+                        }
                     }
                     if page == .folders {
                         runtime.populateFolderHealthPreview()
                         let errorScreen=MacSyncConfigurationView(model:runtime.model,copy:runtime.copy,runtime:runtime,settings:runtime.settings,destinations:runtime.destinations,initialPage:.folders,previewScheme:scheme).allowsHitTesting(false)
-                        try Self.render(errorScreen,name:"page-folders-error-\(suffix)",scheme:scheme,directory:directory,width:1180,height:820)
+                        try await Self.render(errorScreen,name:"page-folders-error-\(suffix)",scheme:scheme,directory:directory,width:1180,height:820)
+                    }
+                    if page == .overview {
+                        runtime.copy.populateScreenshotFixture(page:page,entries:try log.recent(),cycle:try history.cycles(limit:1).first,lastAudit:lastAudit,auditInProgress:false)
+                        let idle=MacSyncConfigurationView(model:runtime.model,copy:runtime.copy,runtime:runtime,settings:runtime.settings,destinations:runtime.destinations,initialPage:.overview,previewScheme:scheme).allowsHitTesting(false)
+                        try await Self.render(idle,name:"page-overview-idle-light",scheme:scheme,directory:directory,width:1180,height:820)
                     }
                     if page == .audit {
                         runtime.copy.populateScreenshotFixture(page: page, entries: try log.recent(), cycle: try history.cycles(limit: 1).first, lastAudit: lastAudit, auditInProgress: false)
                         let idle = MacSyncConfigurationView(model: runtime.model, copy: runtime.copy, runtime: runtime, settings: runtime.settings, destinations: runtime.destinations, initialPage: page, previewScheme: scheme).allowsHitTesting(false)
-                        try Self.render(idle, name: "idle-audit-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
+                        try await Self.render(idle, name: "idle-audit-\(suffix)", scheme: scheme, directory: directory, width: 1180, height: 820)
                         if let report=lastAudit {
-                            try Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:nil).allowsHitTesting(false),
+                            try await Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:nil).allowsHitTesting(false),
                                 name:"page-sheet-audit-all-light",scheme:scheme,directory:directory,width:1000,height:600)
                             for kind in [AuditFindingKind.matching,.missing,.different,.extra] {
-                                try Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:kind).allowsHitTesting(false),
+                                try await Self.render(AuditResultSheet(model:runtime.model,findings:report.findings,kind:kind).allowsHitTesting(false),
                                     name:"page-sheet-audit-\(kind.rawValue)-light",scheme:scheme,directory:directory,width:1000,height:600)
                             }
                         }
@@ -527,7 +601,18 @@ final class MacSyncUIPreviewTests: XCTestCase {
     }
 
     @MainActor
-    private static func render<V: View>(_ view: V, name: String, scheme: ColorScheme, directory: URL, width: Int = 840, height: Int = 420) throws {
+    private static func render<V: View>(_ view: V, name: String, scheme: ColorScheme, directory: URL, width: Int = 840, height: Int = 420) async throws {
+        let expected:String?
+        if name=="page-sheet-queue-light" { expected="queue" }
+        else if name=="page-sheet-history-summary-light" { expected="history-summary" }
+        else if name.hasPrefix("page-sheet-history-details") { expected="history-details" }
+        else if name.hasPrefix("page-sheet-audit-") { expected="audit-results" }
+        else if name=="page-names-light" { expected="names-folders" }
+        else if name=="page-names-files-light" { expected="names-files" }
+        else { expected=nil }
+        ScreenshotLoadProbe.expected=expected
+        ScreenshotLoadProbe.ready=false
+        defer { ScreenshotLoadProbe.expected=nil; ScreenshotLoadProbe.ready=false }
         let background = scheme == .dark
             ? Color(red: 0.13, green: 0.13, blue: 0.14)
             : Color(red: 0.96, green: 0.96, blue: 0.97)
@@ -564,7 +649,17 @@ final class MacSyncUIPreviewTests: XCTestCase {
         window.orderFrontRegardless()
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.85))
+        if let expected {
+            let deadline=ProcessInfo.processInfo.systemUptime+10
+            while !ScreenshotLoadProbe.ready && ProcessInfo.processInfo.systemUptime<deadline {
+                try await Task.sleep(nanoseconds:100_000_000)
+            }
+            guard ScreenshotLoadProbe.ready else {
+                throw NSError(domain:"MacSyncScreenshot",code:1,userInfo:[NSLocalizedDescriptionKey:"No populated view for "+name+" ("+expected+")"])
+            }
+            print("GUI_CAPTURE_READY "+name)
+        }
+        try await Task.sleep(nanoseconds:400_000_000)
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
         XCTAssertEqual(host.bounds.width, CGFloat(width), accuracy: 0.5, "Unexpected host width: \(name)")

@@ -88,8 +88,12 @@ final class MacSyncRuntime: ObservableObject {
         model = MacSyncViewModel(previewOnly: previewOnly)
         copy = MountedCopyController(previewOnly: previewOnly,monitorGate:model.safetyGate)
         settings = SyncSettingsController(previewOnly: previewOnly)
-        updates = SoftwareUpdateController(previewOnly: previewOnly)
+        updates = SoftwareUpdateController(previewOnly: previewOnly, installed:previewOnly ? "0.19.5" : (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.18.4"))
         guard !previewOnly else {
+            sourceHealth=["photo-uploads":.ready,"photo-editing":.ready,"demo-third":.ready]
+            targetHealth=sourceHealth
+            parentHealth = .ready
+            healthCheckedAt=Date()
             automaticStatus = "Copie automatiche abilitate"
             nextAutomaticAttempt = Date().addingTimeInterval(900)
             destinations.update(["photo-uploads": .ready, "photo-editing": .ready, "demo-third": .ready], checkedAt: Date())

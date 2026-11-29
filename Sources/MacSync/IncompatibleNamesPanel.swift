@@ -238,6 +238,7 @@ struct IncompatibleNamesPanel:View {
         guard !Task.isCancelled, listingRequest == request, let page else { return }
         namePage = page
         displayedRequest = request
+        ScreenshotLoadProbe.mark(request.directories ? "names-folders" : "names-files",count:page.rows.count)
     }
 
     @MainActor private func resolveSelection(_ request:NameSelectionRequest) async {

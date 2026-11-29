@@ -485,6 +485,16 @@ struct SyncSummaryMetric: View {
 }
 
 
+@MainActor
+enum ScreenshotLoadProbe {
+    static var expected:String?
+    static var ready=false
+    static func mark(_ key:String, count:Int) {
+        guard expected==key, count>0 else { return }
+        ready=true
+    }
+}
+
 struct MacSyncConfigurationView: View {
     @ObservedObject var model: MacSyncViewModel
     @ObservedObject var copy: MountedCopyController
@@ -1370,8 +1380,7 @@ struct MacSyncConfigurationView: View {
             MacSyncPanel("Ripristino versione precedente",icon:"arrow.uturn.backward",accent:false) {
                 HStack {
                     VStack(alignment:.leading,spacing:4) {
-                        if let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String,
-                           let previous=SignedRollbackPackage.previous(for:installed) {
+                        if let previous=SignedRollbackPackage.previous(for:runtime.previewOnly ? "0.19.5" : (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")) {
                             Text("Versione precedente: "+previous.version).font(.subheadline.weight(.medium))
                             Text("Pacchetto firmato, backup preventivo e conservazione dell’archivio attuale.")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -1401,7 +1410,7 @@ struct MacSyncConfigurationView: View {
             MacSyncPanel("Informazioni", icon: "info.circle", accent: false) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("MacSync · v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.18.11")").font(.subheadline.weight(.semibold))
+                        Text("MacSync · v\(runtime.previewOnly ? "0.19.5" : (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.18.11"))").font(.subheadline.weight(.semibold))
                         Text("Registro SQLite locale").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()

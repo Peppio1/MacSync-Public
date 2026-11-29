@@ -33,12 +33,28 @@ jobs:
           for page in overview folders schedule audit names history settings; do test -s "$dir/page-$page-light.png"; done
           for page in queue history-summary history-details audit-all name-confirmation; do test -s "$dir/page-sheet-$page-light.png"; done
           test -s "$dir/alert-rollback-light.png"
+          for name in page-names-files page-settings-mirror-recovery page-settings-mirror-permanent page-overview-idle alert-update-available alert-reset-complete alert-update-verified alert-update-incomplete alert-seed-confirm; do
+            test -s "$dir/$name-light.png"
+          done
+          "$RUNNER_TEMP/macsync-packaging/bin/python" - "$dir" <<'PY'
+          import pathlib, sys
+          from PIL import Image
+          root=pathlib.Path(sys.argv[1])
+          originals=root/"native-alpha"
+          originals.mkdir(exist_ok=True)
+          for p in root.glob("alert-*.png"):
+              im=Image.open(p).convert("RGBA")
+              p.rename(originals/p.name)
+              bg=Image.new("RGBA",im.size,(246,246,246,255))
+              bg.alpha_composite(im)
+              bg.convert("RGB").save(p)
+          PY
           ls -lh "$dir"/*.png
           find "$dir" -name '*.png' -maxdepth 1 | wc -l
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: MacSync-0.19.5-GUI-Light
-          path: ${{ runner.temp }}/macsync-ui-previews/*.png
+          name: MacSync-0.19.5-GUI-Light-Complete
+          path: ${{ runner.temp }}/macsync-ui-previews/**/*.png
           if-no-files-found: warn
           retention-days: 7

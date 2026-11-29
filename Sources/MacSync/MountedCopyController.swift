@@ -85,6 +85,14 @@ final class MountedCopyController: ObservableObject {
             auditProgress = progress; auditStatus = "Verifica in corso"
         }
     }
+    func populateMirrorScreenshot(recovery:Bool) {
+        guard previewOnly else { return }
+        mirrorEnabled=true;mirrorRecovery=recovery;mirrorRetention=15
+        mirrorProtections.absoluteEnabled=true;mirrorProtections.absoluteLimit=100
+        mirrorProtections.fractionEnabled=true;mirrorProtections.percentLimit=10
+        mirrorProtections.emptyEnabled=true
+        mirrorStatus="Cancellazioni speculari autorizzate — dati dimostrativi"
+    }
     @Published var status = "Copie ferme: puoi selezionare cartelle locali o SMB già montate."
     @Published var active = false
     @Published private(set) var nextScheduledRun: Date?

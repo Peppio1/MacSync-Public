@@ -121,6 +121,7 @@ struct QueuePreviewSheet: View {
                     let returned=ProcessInfo.processInfo.systemUptime
                     copy.uiResponsiveness.record("metric_ui_queue_query",seconds:returned-queryStarted)
                     snapshot=next;warning="";updated=Date()
+                    ScreenshotLoadProbe.mark("queue",count:next.rows.count)
                     if firstResult {
                         copy.uiResponsiveness.record("metric_ui_queue_first_result",seconds:returned-requestedAt)
                         firstResult=false

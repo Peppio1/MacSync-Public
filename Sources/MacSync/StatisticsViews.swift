@@ -363,7 +363,7 @@ struct SyncHistorySheet: View {
             DispatchQueue.global(qos:.utility).async {
                 do {
                     let result=try SyncCycleHistory(path:path,readOnly:true).totals(cycleID:cycle)
-                    DispatchQueue.main.async { if scope==selected { totals=result } }
+                    DispatchQueue.main.async { if scope==selected { totals=result; ScreenshotLoadProbe.mark("history-summary",count:result.byRoot.count) } }
                 } catch { DispatchQueue.main.async { message=error.localizedDescription } }
             }
         } catch { message=error.localizedDescription }
@@ -457,6 +457,7 @@ struct HistoryDetailsSheet:View {
                     DispatchQueue.main.async {
                         if reset { rows=page; selectedRow=nil } else { rows+=page }
                         cursor=page.last?.id ?? after; more=page.count==200; busy=false
+                        ScreenshotLoadProbe.mark("history-details",count:rows.count)
                     }
                 } catch { DispatchQueue.main.async { busy=false;message=error.localizedDescription } }
             }
@@ -993,6 +994,7 @@ struct AuditResultSheet:View {
         },onCancel:{ cancel.cancel() })
         guard !Task.isCancelled, let page, self.request == request else { return }
         rows = page.rows; roots = page.roots; total = page.total; loading = false
+        ScreenshotLoadProbe.mark("audit-results",count:rows.count)
     }
     private func open(_ show:Bool) {
         guard let f=rows.first(where:{$0.id==selected}) else{return}
