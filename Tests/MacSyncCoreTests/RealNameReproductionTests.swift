@@ -1,0 +1,205 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import MacSyncCore
+
+/// Reproduction only, no production changes. Failures are expected evidence.
+final class RealNameReproductionTests: XCTestCase {
+    private let fm=FileManager.default
+    private func dumpState(_ path:String,_ journal:ChangeJournal,_ label:String)throws {
+        let jobs=try journal.pending(limit:1000)
+        print("NAME_REPRO phase=\(label) pending=\(jobs.count) deletes=\(jobs.filter{$0.kind == .delete}.count)")
+        for j in jobs {
+            let current = j.kind == .delete ? try journal.deletionIsCurrent(id:j.id,rootID:j.rootID,relativePath:j.relativePath) : true
+            print("NAME_REPRO_JOB phase=\(label) id=\(j.id) kind=\(j.kind) path=\(j.relativePath.debugDescription) current=\(current)")
+        }
+        var h:OpaquePointer?
+        guard sqlite3_open_v2(path,&h,SQLITE_OPEN_READONLY,nil)==SQLITE_OK,let db=h else {
+            throw JournalError.database("Diagnostic open failed")
+        }
+        defer {sqlite3_close(db)}
+        for sql in ["SELECT id,root_id,original_path,current_path,state,observed_sequence FROM selective_name_exception ORDER BY id",
+                    "SELECT exception_id,root_id,path FROM selective_name_guard ORDER BY exception_id,path",
+                    "SELECT COUNT(*) FROM selective_invalid_upload",
+                    "SELECT root_id,relative_path,kind,reason FROM source_name_members WHERE reason<>'' ORDER BY relative_path"] {
+            var st:OpaquePointer?
+            if sqlite3_prepare_v2(db,sql,-1,&st,nil)==SQLITE_OK,let q=st {
+                while sqlite3_step(q)==SQLITE_ROW {
+                    let row=(0..<sqlite3_column_count(q)).map{ i in
+                        sqlite3_column_text(q,i).map{String(cString:$0)} ?? "NULL"
+                    }
+                    print("NAME_REPRO_SQL \(row)")
+                }
+                sqlite3_finalize(q)
+            }
+        }
+    }
+    private func withFixture(smb:Bool,_ body:(URL,URL,URL,String,URL)throws->Void)throws {
+        let env=ProcessInfo.processInfo.environment
+        let helper=URL(fileURLWithPath:try XCTUnwrap(env["MACSYNC_TEST_RCLONE"]))
+        XCTAssertTrue(fm.isExecutableFile(atPath:helper.path))
+        let name="macsync-ci-name-repro-"+UUID().uuidString
+        let base=fm.temporaryDirectory.appendingPathComponent(name).resolvingSymlinksInPath()
+        defer {try? fm.removeItem(at:base)}
+        let source=base.appendingPathComponent("source")
+        try fm.createDirectory(at:source,withIntermediateDirectories:true)
+        var target=base.appendingPathComponent("target"),raw=target
+        if smb {
+            guard env["MACSYNC_V0192_REQUIRE_SMB"]=="1",env["MACSYNC_TEST_SMB_HOST"]=="127.0.0.1",
+                  env["MACSYNC_TEST_SMB_SHARE"]=="MacSyncCI" else {throw XCTSkip("Disposable SMB fixture required")}
+            let mount=URL(fileURLWithPath:try XCTUnwrap(env["MACSYNC_TEST_SMB_MOUNT"]))
+            let binding=try DirectoryBinding.read(mount)
+            XCTAssertEqual(binding.volume.fileSystem.lowercased(),"smbfs")
+            XCTAssertTrue(binding.volume.isStrongIdentity)
+            let fixture=URL(fileURLWithPath:try XCTUnwrap(env["MACSYNC_TEST_SMB_ROOT"]))
+            let rawPath=try String(contentsOf:fixture.appendingPathComponent("share-path"),encoding:.utf8)
+                .trimmingCharacters(in:.whitespacesAndNewlines)
+            guard rawPath.hasPrefix("/private/tmp/macsync-ci-share.") else {throw JournalError.database("Unexpected test share")}
+            target=mount.appendingPathComponent(name)
+            raw=URL(fileURLWithPath:rawPath).appendingPathComponent(name)
+        }
+        try fm.createDirectory(at:target,withIntermediateDirectories:false)
+        try body(source,target,raw,base.appendingPathComponent("state.sqlite").path,helper)
+    }
+    private func put(_ path:String,under root:URL)throws {
+        let url=root.appendingPathComponent(path)
+        try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data(path.utf8).write(to:url)
+        // Avoid stability-age effects and compare exact bytes on destination.
+        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_000)],ofItemAtPath:url.path)
+    }
+    private func audit(_ session:SeededArchiveSession,_ mode:ArchiveAuditMode)throws {
+        let result=try session.auditPreservingQueuedChanges(mode:mode,repair:true,queueMirrorExtras:true,reconcileOrdinaryJobs:true)
+        print("NAME_REPRO_AUDIT mode=\(mode) findings=\(result.findings.count) queued=\(result.queuedRepairs) bytes=\(result.bytesRead)")
+    }
+    private func folders(smb:Bool,preexisting:Bool,automatic:Bool)throws {
+        try withFixture(smb:smb) { source,target,raw,path,helper in
+            let bad=["52989 AX571 - ","53705 AX571 - ","53782 AX571 - ","54918 KE690 - PROTEZIONE FOTOCAMERA MAGNETICA."]
+            let good=try bad.map{try XCTUnwrap(NameRectification.proposedName($0))}
+            var files:[String]=[]
+            for i in bad.indices {
+                for k in 0..<(i==3 ? 4:3) {
+                    let ext=i==3 ? ["jpg","jpg","jpg","psd"][k]:"DNG"
+                    files.append(bad[i]+"/photo-\(k)."+ext)
+                }
+            }
+            // Exact log shape: 3 valid directories + 9 files, 4 invalid
+            // directories + 13 files; total 29 objects, no old target objects.
+            for i in 0..<3 {for k in 0..<3 {try put("valid-\(i)/photo-\(k).jpg",under:source)}}
+            if preexisting {for f in files {try put(f,under:source)}}
+            let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inventory.experimentalSourceNameLineage=false
+            inventory.experimentalLineageQueueProtection=false
+            inventory.experimentalSelectiveNameExceptions=true
+            journal.experimentalSourceNameLineage=false
+            _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:[map])
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            try audit(session,.quick)
+            let first=try worker.runCycle(enabled:true)
+            XCTAssertEqual(first.copied,12)
+            XCTAssertEqual(first.failed,0)
+            if !preexisting {
+                try audit(session,.quick)
+                Thread.sleep(forTimeInterval:0.03)
+                for f in files {try put(f,under:source)}
+                _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            }
+            // Server-side raw directory listings are independent of SMB
+            // aliases. Never treat a missing client listing as absence.
+            for n in bad {XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(n.utf8)})}
+            let consent=try MirrorAuthorization.capture(journal:journal,mappings:[map])
+            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:[map],
+                policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                authorization:consent,transferEngine:.rcloneDirect(helper))
+            let rows=try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path)
+            XCTAssertEqual(Set(rows.map(\.relativePath)),Set(bad))
+            try dumpState(path,journal,"before-rectification")
+            if automatic {
+                let result=try NameRectification.executeLocal(items:rows,roots:["photos":source.path],journal:journal,log:log)
+                XCTAssertEqual(result.sourceRenamed,4)
+                XCTAssertEqual(result.failed,0)
+            } else {
+                for (a,b) in zip(bad,good) {try fm.moveItem(at:source.appendingPathComponent(a),to:source.appendingPathComponent(b))}
+            }
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            try dumpState(path,journal,"after-rectification")
+            try audit(session,.intelligent)
+            try dumpState(path,journal,"after-intelligent-before-copy")
+            let copied=try worker.runCycle(enabled:true)
+            XCTAssertEqual(copied.copied,17)
+            XCTAssertEqual(copied.failed,0)
+            let candidates=try journal.pending(limit:1000).filter{$0.kind == .delete}
+            let acknowledged=try journal.acknowledgeAbsentAuditDeletes(candidates,mappings:[map],shouldContinue:{true})
+            let deleted=try mirror.runCycle(pageSize:100,priorAbsenceCandidates:candidates)
+            print("NAME_REPRO_MIRROR acknowledged=\(acknowledged) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred)")
+            XCTAssertEqual(deleted.removed,0)
+            XCTAssertEqual(deleted.directories,0)
+            try dumpState(path,journal,"after-copy-and-mirror")
+            for mode in [ArchiveAuditMode.quick,.intelligent] {
+                try audit(session,mode)
+                try dumpState(path,journal,"after-\(mode)")
+            }
+            let reopened=try ChangeJournal(path:path)
+            try dumpState(path,reopened,"reopened")
+            for f in files {
+                let i=try XCTUnwrap(bad.firstIndex{f.hasPrefix($0+"/")})
+                let dest=good[i]+String(f.dropFirst(bad[i].count))
+                XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent(dest)),Data(f.utf8))
+            }
+            for n in bad {XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(n.utf8)})}
+            XCTAssertTrue(try reopened.pending(limit:1000).isEmpty,"REPRO: obsolete deletions after rectifying never-published paths")
+        }
+    }
+    func testInitialFoldersAutomaticLocal()throws {try folders(smb:false,preexisting:true,automatic:true)}
+    func testInitialFoldersManualLocal()throws {try folders(smb:false,preexisting:true,automatic:false)}
+    func testNewFoldersAutomaticLocal()throws {try folders(smb:false,preexisting:false,automatic:true)}
+    func testInitialFoldersAutomaticSMB()throws {try folders(smb:true,preexisting:true,automatic:true)}
+    func testInitialFoldersManualSMB()throws {try folders(smb:true,preexisting:true,automatic:false)}
+    func testNewFoldersAutomaticSMB()throws {try folders(smb:true,preexisting:false,automatic:true)}
+
+    private func fileNames(smb:Bool)throws {
+        try withFixture(smb:smb) { source,target,raw,path,helper in
+            let names=["end-space.jpg ","end-dot.jpg.","mid-space .jpg","mid-dot..jpg","question?.jpg","colon:.jpg","space-noext ","valid.jpg"]
+            let invalid=Set(["end-space.jpg ","end-dot.jpg.","question?.jpg","colon:.jpg","space-noext "])
+            for n in names {try put("valid-folder/"+n,under:source)}
+            let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inventory.experimentalSourceNameLineage=false
+            inventory.experimentalLineageQueueProtection=false
+            inventory.experimentalSelectiveNameExceptions=true
+            _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:[map])
+            let rows=try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path)
+            print("NAME_REPRO_FILES rows=\(rows.map{$0.name.debugDescription})")
+            XCTAssertEqual(Set(rows.map(\.name)),invalid)
+            for n in names {
+                print("NAME_REPRO_LEAF \(n.debugDescription) utf8=\(Array(n.utf8)) valid=\(WindowsPathSafety.validComponent(n))")
+                XCTAssertEqual(WindowsPathSafety.validComponent(n),!invalid.contains(n))
+            }
+            try audit(session,.quick)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            _=try worker.runCycle(enabled:true)
+            let actual=try fm.contentsOfDirectory(atPath:raw.appendingPathComponent("valid-folder").path)
+            print("NAME_REPRO_FILES_TARGET \(actual.map{$0.debugDescription})")
+            XCTAssertEqual(Set(actual),Set(names).subtracting(invalid))
+            for n in actual {XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("valid-folder/"+n)),Data(("valid-folder/"+n).utf8))}
+            // Monitor event paths after the initial audit; separate names.
+            let newNames=["later.jpg ","later.jpg.","later .jpg"]
+            for n in newNames {try put("valid-folder/"+n,under:source)}
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:source.appendingPathComponent("valid-folder"),eventID:1)
+            let later=try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path)
+            XCTAssertEqual(Set(later.map(\.name)),invalid.union(["later.jpg ","later.jpg."]))
+            _=try worker.runCycle(enabled:true)
+            let laterActual=try fm.contentsOfDirectory(atPath:raw.appendingPathComponent("valid-folder").path)
+            print("NAME_REPRO_FILES_LATER_TARGET \(laterActual.map{$0.debugDescription})")
+            XCTAssertEqual(Set(laterActual),Set(names).subtracting(invalid).union(["later .jpg"]))
+            try dumpState(path,journal,"file-names")
+        }
+    }
+    func testFileNamesLocal()throws {try fileNames(smb:false)}
+    func testFileNamesSMB()throws {try fileNames(smb:true)}
+}

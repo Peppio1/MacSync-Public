@@ -1,0 +1,51 @@
+name: Reproduce v0.19.5 real incompatible-name cases (no production changes)
+on:
+  push:
+    branches: [probe-v0196-real-name-reproduction]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    strategy:
+      fail-fast: false
+      matrix:
+        destination: [local, smb]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require only test changes relative to published v0.19.5
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s\n' .github/workflows/v0196-name-reproduction.yml Tests/MacSyncCoreTests/RealNameReproductionTests.swift | sort)"
+          test "$(git diff --name-only v0.19.5 HEAD | sort)" = "$expected"
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        if: matrix.destination == 'smb'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        if: matrix.destination == 'smb'
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Run real case reproduction on local destination
+        if: matrix.destination == 'local'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/test.*Local'
+      - name: Run real case reproduction on mounted SMB destination
+        if: matrix.destination == 'smb'
+        env:
+          MACSYNC_V0192_REQUIRE_SMB: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/test.*SMB'
+      - name: Cleanup disposable share
+        if: always() && matrix.destination == 'smb'
+        run: bash scripts/ci/cleanup-local-samba.sh
