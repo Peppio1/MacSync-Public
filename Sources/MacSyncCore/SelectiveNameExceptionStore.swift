@@ -401,6 +401,59 @@ enum SelectiveNameExceptionStore {
         return try !rootUncertain(db,root:root)
     }
 
+
+    /// A directory can arrive in a different watched root with its invalid
+    /// spelling and full identity intact. Its birth time predates that root's
+    /// last scan. Accept only the peer's independently proven exact invalid
+    /// episode, never just a matching inode, basename, or empty queue.
+    /// This is local job provenance, NOT proof of remote absence. Existing
+    /// per-path history and publication checks still apply to the receiving
+    /// root and retirement still installs literal SMB quarantine.
+    private static func incomingInvalidDirectoryProof(_ db:OpaquePointer,root:String,source:String,
+                                                       path:String,identity:Data)throws->Bool {
+        guard try !rootUncertain(db,root:root) else {return false}
+        let q=try prepare(db,"""
+            SELECT e.root_id,e.source_binding,0 FROM selective_retired_invalid r
+            JOIN selective_name_exception e ON e.id=r.exception_id
+            JOIN watched_roots w ON w.root_id=e.root_id
+            JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
+            JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target' AND t.stamp=e.target_binding
+            JOIN directory_bindings target ON target.root_id=?1 AND target.role='target' AND target.stamp<>t.stamp
+            WHERE e.root_id<>?1 AND e.source_binding<>?2 AND e.kind='directory'
+              AND e.state='missing' AND e.current_path IS NULL
+              AND e.identity=?4 AND r.identity=?4 AND r.path=?3
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=r.path)
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND NOT EXISTS(SELECT 1 FROM file_inventory f WHERE f.root_id=e.root_id AND f.lineage_observed_identity=?4)
+            UNION
+            SELECT x.root_id,x.source_binding,1 FROM selective_invalid_upload x
+            JOIN watched_roots w ON w.root_id=x.root_id
+            JOIN directory_bindings s ON s.root_id=x.root_id AND s.role='source' AND s.stamp=x.source_binding
+            JOIN directory_bindings t ON t.root_id=x.root_id AND t.role='target' AND t.stamp=x.target_binding
+            JOIN directory_bindings target ON target.root_id=?1 AND target.role='target' AND target.stamp<>t.stamp
+            JOIN file_inventory f ON f.root_id=x.root_id AND f.relative_path=x.path
+              AND f.kind='directory' AND f.lineage_observed_identity=x.identity
+            WHERE x.root_id<>?1 AND x.source_binding<>?2 AND x.path=?3 AND x.identity=?4
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h JOIN selective_name_exception e ON e.id=h.exception_id
+                 WHERE e.root_id=x.root_id AND e.identity=x.identity);
+            """)
+        defer {sqlite3_finalize(q)}
+        try bind(root,1,q,db);try bind(source,2,q,db);try bind(path,3,q,db);try bind(identity,4,q,db)
+        let rc=sqlite3_step(q)
+        guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+        guard rc==SQLITE_ROW else {return false}
+        let peer=try string(q,0),peerSource=try string(q,1),pending=sqlite3_column_int(q,2)==1
+        let next=sqlite3_step(q)
+        guard next==SQLITE_ROW || next==SQLITE_DONE else {throw fail(db)}
+        guard next==SQLITE_DONE,try !rootUncertain(db,root:peer) else {return false}
+        if pending {
+            var old=TrackedItem(relativePath:path,kind:"directory",size:0,modifiedAt:0)
+            old.storedLineageIdentity=identity
+            return try speculativeJob(db,root:peer,source:peerSource,old:old) != nil
+        }
+        return true
+    }
+
     // Only the very first source-monitor upload of a new, unpublishable
     // spelling can receive this provenance. Not proof of remote absence.
     static func canMarkSpeculative(_ db:OpaquePointer,root:String,source:String,row:TrackedItem,departingPath:String?=nil,cleanCheckpoint:Bool=false)throws->Bool {
@@ -415,7 +468,13 @@ enum SelectiveNameExceptionStore {
         // strict retirement predicate; a stale or uncertain marker is not
         // authority. No remote absence or compatible-path proof is inferred.
         var nestedProof=false
-        if row.relativePath.contains("/"),try !rootUncertain(db,root:root) {
+        // New incoming directory only: no same-root departure may borrow
+        // peer provenance. Children use the existing exact parent proof.
+        if row.kind=="directory",departingPath==nil {
+            nestedProof=try incomingInvalidDirectoryProof(db,root:root,source:source,
+                path:row.relativePath,identity:bytes)
+        }
+        if !nestedProof,row.relativePath.contains("/"),try !rootUncertain(db,root:root) {
             let parents=try prepare(db,"""
                 SELECT f.relative_path,f.kind,f.lineage_observed_identity
                 FROM selective_invalid_upload x

@@ -386,6 +386,64 @@ final class SelectiveNameExceptionTests:XCTestCase {
 
 
 
+
+    private func incomingInvalidDirectoryScenario(peerFirst:Bool,removeProof:Bool)throws {
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let second=source.deletingLastPathComponent().appendingPathComponent("source2")
+            let secondTarget=target.deletingLastPathComponent().appendingPathComponent("target2")
+            try fm.createDirectory(at:second,withIntermediateDirectories:false)
+            try fm.createDirectory(at:secondTarget,withIntermediateDirectories:false)
+            _=try inventory.reconcile(rootID:"finished",root:second,origin:.initialInventory)
+            let map=try MountedFolderMapping(rootID:"finished",source:second,target:secondTarget)
+            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+            // Do not run QUICK on the receiving root. The fixture therefore
+            // cannot pass merely through a fresh global clean certificate.
+            let bad=source.appendingPathComponent("phone.")
+            try fm.moveItem(at:source.appendingPathComponent("phone"),to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE root_id='photos' AND path='phone.'"),1)
+            let incoming=second.appendingPathComponent("phone.")
+            try fm.moveItem(at:bad,to:incoming)
+            if peerFirst {
+                _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_retired_invalid r JOIN selective_name_exception e ON e.id=r.exception_id WHERE e.root_id='photos' AND r.path='phone.'"),1)
+                if removeProof {
+                    var handle:OpaquePointer?
+                    guard sqlite3_open_v2(path,&handle,SQLITE_OPEN_READWRITE,nil)==SQLITE_OK,let db=handle else {throw JournalError.database("Test open failed")}
+                    defer {sqlite3_close(db)}
+                    XCTAssertEqual(sqlite3_exec(db,"DELETE FROM selective_retired_invalid WHERE path='phone.';",nil,nil,nil),SQLITE_OK)
+                }
+            }
+            _=try inventory.reconcile(rootID:"finished",root:second,eventID:3)
+            let count=try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE root_id='finished'")
+            if removeProof {
+                XCTAssertEqual(count,0)
+                return
+            }
+            XCTAssertEqual(count,10)
+            if !peerFirst {_=try inventory.reconcile(rootID:"photos",root:source,eventID:4)}
+            let fixed=second.appendingPathComponent("phone-")
+            try fm.moveItem(at:incoming,to:fixed)
+            _=try inventory.reconcile(rootID:"finished",root:second,eventID:5)
+            XCTAssertFalse(try journal.pending(limit:100).contains{$0.rootID=="finished" && $0.kind == .delete && $0.relativePath.hasPrefix("phone.")})
+            XCTAssertTrue(try journal.pending(limit:100).contains{$0.rootID=="finished" && $0.kind == .upsert && $0.relativePath=="phone-/sub/photo-0.jpg"})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_smb_quarantine WHERE root_id='finished' AND path='phone.'"),1)
+            // No physical deletes or copies have been requested by this test.
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone/sub/photo-0.jpg")),Data([0]))
+        }
+    }
+
+    func testV0198IncomingInvalidDirectoryPeerDepartureFirst()throws {
+        try incomingInvalidDirectoryScenario(peerFirst:true,removeProof:false)
+    }
+    func testV0198IncomingInvalidDirectoryArrivalFirst()throws {
+        try incomingInvalidDirectoryScenario(peerFirst:false,removeProof:false)
+    }
+    func testV0198IncomingInvalidDirectoryMissingPeerProofFailsClosed()throws {
+        try incomingInvalidDirectoryScenario(peerFirst:true,removeProof:true)
+    }
+
     func testV0198NestedInvalidChildrenRetireOnlyProvenJobs()throws {
         try lab { source,target,path,inventory,journal in
             let fm=FileManager.default
