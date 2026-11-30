@@ -1308,6 +1308,16 @@ final class MountedCopyController: ObservableObject {
                     // consent. Bounded page, no recursive destination scan.
                     if gate.isReady,!cancellation.isCancelled,!summary.interrupted,
                        try journal.pendingUploads(limit:1).isEmpty {
+                        // Reuse narrow correction evidence before physical mirror work.
+                        do {
+                            absentDeletes+=try journal.reconcileRectifiedNamesAfterCopy(mappings:maps,throughID:highWater,
+                                shouldContinue:{gate.isReady && !cancellation.isCancelled})
+                        } catch SeedVerificationError.cancelled {
+                            // Monitor changed; keep uncommitted operations in queue.
+                        } catch {
+                            try? log.record(level:.warning,rootID:"app",action:"selective_invalid_cycle_deferred",
+                                message:"Riconciliazione mirata rinviata: "+SyncDiagnostic.describe(error))
+                        }
                         let page=try journal.pendingDeletePage(afterID:0,throughID:highWater,
                             previousLength:absencePreviousLength,previousID:absencePreviousID,limit:1000)
                         if page.count==1000,let last=page.last {
@@ -1325,7 +1335,7 @@ final class MountedCopyController: ObservableObject {
                             publish(force:true)
                             let tick=ProcessInfo.processInfo.systemUptime
                             do {
-                                absentDeletes=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:maps,
+                                absentDeletes+=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:maps,
                                     shouldContinue:{gate.isReady && !cancellation.isCancelled})
                                 try? log.record(level:.info,rootID:"app",action:"queue_absent_reconciled",
                                     durationSeconds:ProcessInfo.processInfo.systemUptime-tick,

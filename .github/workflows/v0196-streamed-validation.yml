@@ -1,0 +1,49 @@
+name: MacSync v0.19.6 streamed reconciliation validation
+on:
+  push:
+    branches: [probe-v0196-streamed-reconciliation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  large-and-regression:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Large subtree cancellation and retry
+        run: swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testStreamed5001AndCancellationLocal
+      - name: Current race, FSEvents and bounded 1000-item benchmark
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal|V0196FinalValidationTests/testTargetedMutationAndLegacySafetyLocal|V0196FinalValidationTests/testBenchmark1000Local'
+      - name: Targeted local reproduction regressions
+        if: always()
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          MACSYNC_TEST_RCLONE="$RUNNER_TEMP/macsync-rclone/rclone" swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/test.*Local'
+  smb:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Targeted SMB reproduction and hidden legacy safety
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/test.*SMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected'
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh

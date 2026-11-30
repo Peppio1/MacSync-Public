@@ -1,0 +1,79 @@
+name: MacSync v0.19.6 final validation (tests only)
+on:
+  push:
+    branches: [probe-v0196-final-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify unchanged candidate engine
+        run: |
+          test -z "$(git diff --name-only fad70e133208e2f3da3319ddf031afb2f23e9848 HEAD -- Sources Packaging)"
+      - name: Same-runner benchmark on published 0.19.5
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/macsync-baseline" v0.19.5
+          cp Tests/MacSyncCoreTests/V0196FinalValidationTests.swift "$RUNNER_TEMP/macsync-baseline/Tests/MacSyncCoreTests/"
+          swift test --package-path "$RUNNER_TEMP/macsync-baseline" -Xswiftc -warnings-as-errors -Xswiftc -DMACSYNC_V0196_BASELINE --filter V0196FinalValidationTests/testBenchmark1000Local
+      - name: Same fixture on candidate 0.19.6
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testBenchmark1000Local
+  local-safety:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Actual FSEvents and concurrent change safety
+        run: swift test -Xswiftc -warnings-as-errors --filter 'V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal|V0196FinalValidationTests/testTargetedMutationAndLegacySafetyLocal'
+      - name: Functional test above provisional 5000 limit
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testLimit5001SafeQuickFallbackLocal
+      - name: Two 1200-name automatic and manual batches, functional regression
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_BULK: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testRepeated1200ManualCorrectionsPreserveNewFiles|SelectiveNameExceptionTests/testRepeated1200AutomaticSourceOnlyBatchesWithStopResumeAndCopies'
+  smb-safety:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Protect literal legacy copy on SMB
+        run: swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testLegacyLiteralSMBProtected
+      - name: Real SMB dismount and verified same-share remount regression
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh

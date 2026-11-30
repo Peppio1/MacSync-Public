@@ -205,7 +205,14 @@ public enum SignedRollbackTransaction {
         try UpdateRecoveryCoordinator.disableCopyAuthorizations(defaults)
         defaults.set("v"+installed,forKey:"MacSync.updates.skippedStableTag")
         guard defaults.synchronize() else { throw ApplicationRollback.Failure("Preferenze non salvate.") }
-        try preparePredecessorDatabase(database:current,allowProtectedDeletions:true)
+        // 0.19.6 uses the same durable selective schema as 0.19.5.
+        // Streaming proof tables are TEMP only. Preserve every quarantine,
+        // queue row and guard on this supported downgrade; the older
+        // engine already enforces these vetoes. Older pairs still require
+        // their existing conservative projection and archive.
+        if !(installed=="0.19.6" && package.version=="0.19.5") {
+            try preparePredecessorDatabase(database:current,allowProtectedDeletions:true)
+        }
         _ = try ApplicationRollback.replaceApplication(target:target,backup:candidate) {
             try package.validateApplication($0)
         }
