@@ -18,6 +18,7 @@ final class DiagnosticReportTests: XCTestCase {
         XCTAssertEqual(snapshot.counts["change_queue"],2)
         XCTAssertEqual(snapshot.counts["queue_pending"],1)
         XCTAssertEqual(snapshot.counts["queue_completed"],1)
+        XCTAssertEqual(snapshot.counts["queue_pending_delete",default:0]+snapshot.counts["queue_pending_upsert",default:0],1)
         XCTAssertGreaterThan(snapshot.pageSize ?? 0,0)
         XCTAssertGreaterThan(snapshot.pageCount ?? 0,0)
         XCTAssertNotNil(snapshot.freePages)

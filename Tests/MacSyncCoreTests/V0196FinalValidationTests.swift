@@ -81,6 +81,55 @@ final class V0196FinalValidationTests:XCTestCase {
     private func pendingDeletes(_ path:String)throws->Int {
         try scalar(path,"SELECT COUNT(*) FROM change_queue WHERE completed=0 AND kind='delete'")
     }
+    // Identical fixture and test source on published 0.19.6 and candidate.
+    // 1000 objects exactly, 200 changed by rectification, no bulk suite.
+    func testV0197Benchmark1000Local()throws {
+        try fixture { source,target,_,path in
+            for group in 0..<100 {
+                let folder=group<20 ? "phone-\(group) ":"phone-\(group)"
+                for k in 0..<9 {
+                    let rel=folder+"/p-\(k).jpg"
+                    try put(rel,under:source)
+                    if group>=20 {try put(rel,under:target)}
+                }
+            }
+            let (i,j,map,session)=try setup(source,target,path)
+            let names=try rows(i,source,j)
+            XCTAssertEqual(names.count,20)
+            let start=ProcessInfo.processInfo.systemUptime
+            let rect=try NameRectification.executeLocal(items:names,roots:["photos":source.path],journal:j,log:SyncActivityLog(path:path))
+            XCTAssertEqual(rect.sourceRenamed,20)
+            XCTAssertEqual(rect.failed,0)
+            _=try i.reconcile(rootID:"photos",root:source,eventID:1)
+            let rectSeconds=ProcessInfo.processInfo.systemUptime-start
+            let copyStart=ProcessInfo.processInfo.systemUptime
+            let copied=try worker(j,map,path).runCycle(enabled:true)
+            let copySeconds=ProcessInfo.processInfo.systemUptime-copyStart
+            XCTAssertEqual(copied.copied,200)
+            XCTAssertEqual(copied.failed,0)
+            let before=try pendingDeletes(path)
+            var visited=0
+            let reconcileStart=ProcessInfo.processInfo.systemUptime
+            let retired=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),onProbe:{_,_,n in visited+=n})
+            let reconcileSeconds=ProcessInfo.processInfo.systemUptime-reconcileStart
+            XCTAssertEqual(retired,before)
+            XCTAssertEqual(try pendingDeletes(path),0)
+            XCTAssertLessThanOrEqual(visited,200)
+            let idleStart=ProcessInfo.processInfo.systemUptime
+            XCTAssertEqual(try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),onProbe:{_,_,_ in XCTFail("Idle cycle must not probe filesystem")}),0)
+            let idle=ProcessInfo.processInfo.systemUptime-idleStart
+            for group in 0..<100 {
+                for k in 0..<9 {
+                    XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone-\(group)/p-\(k).jpg")),Data([37,42]))
+                }
+            }
+            let report=try audit(session)
+            XCTAssertEqual(report.bytesRead,0)
+            XCTAssertEqual(report.queuedRepairs,0)
+            print("V0197_BENCH total=1000 affected=200 rect=\(rectSeconds) copy=\(copySeconds) reconcile=\(reconcileSeconds) idle=\(idle) before=\(before) retired=\(retired) pending=0 target_rows=\(visited)")
+        }
+    }
+
     func testBenchmark1000Local()throws {
         try fixture { source,target,_,path in
             // Exactly 1,000 objects, 200 affected, 800 unchanged. Match

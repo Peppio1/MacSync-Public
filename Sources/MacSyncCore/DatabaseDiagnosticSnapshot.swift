@@ -77,6 +77,9 @@ public struct DatabaseDiagnosticSnapshot: Codable, Equatable, Sendable {
                 let tables=["change_queue","queue_completion_ledger","file_inventory","name_rectification_receipts",
                     "name_rectification_monitor_links","publication_intents","transfer_recovery",
                     "retired_delete_evidence","retired_publication_evidence","blocked_name_jobs",
+                    "selective_name_exception","selective_name_guard","selective_name_detached",
+                    "selective_invalid_upload","selective_retired_invalid","selective_smb_quarantine",
+                    "selective_remount_hold","selective_restore_proof","selective_clean_baseline",
                     "sync_activity","sync_cycles_v1","sync_cycle_events_v1","mirror_recovery"]
                 var all=true
                 for table in includeCounts ? tables : [] {
@@ -85,7 +88,9 @@ public struct DatabaseDiagnosticSnapshot: Codable, Equatable, Sendable {
                     guard exists==1,let count=scalar("SELECT count(*) FROM "+table+";") else { all=false;continue }
                     counts[table]=count
                     if table=="change_queue" {
-                        for (key,condition) in [("queue_pending","completed=0"),("queue_completed","completed=1")] {
+                        for (key,condition) in [("queue_pending","completed=0"),("queue_completed","completed=1"),
+                            ("queue_pending_delete","completed=0 AND kind='delete'"),
+                            ("queue_pending_upsert","completed=0 AND kind='upsert'")] {
                             if let n=scalar("SELECT count(*) FROM change_queue WHERE "+condition+";") { counts[key]=n }
                             else { all=false }
                         }
