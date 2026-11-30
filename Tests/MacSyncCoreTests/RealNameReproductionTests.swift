@@ -1197,6 +1197,246 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist26Local()throws {try extendedChecklist(26,smb:false)}
     func testV0198Checklist26SMB()throws {try extendedChecklist(26,smb:true)}
 
+
+    // Actual photo workflow requested by the user. Real FSEvents on two
+    // watched roots, different mapped target directories, ordinary cycles
+    // after a single initial QUICK. Payloads are synthetic bytes, not codecs.
+    private func photoWorkflowCrossRoot(_ mode:String,smb:Bool)throws {
+        try withFixture(smb:smb) { baseSource,baseTarget,baseRaw,path,helper in
+            let ids=["prova1","prova2"],targetNames=["foto1","foto2"]
+            let sources=ids.map{baseSource.appendingPathComponent($0)}
+            let targets=targetNames.map{baseTarget.appendingPathComponent($0)}
+            let raws=targetNames.map{baseRaw.appendingPathComponent($0)}
+            let large=mode=="realistic"
+            let leafNames=["front.jpg","back.jpg","raw.dng","edit.psd"]
+            let sizes=large ? [2_000_000,3_000_000,25_000_000,50_000_000] : [31,47,63,91]
+            var original:[String:Data]=[:],edited:[String:Data]=[:]
+            for i in 0..<2 {
+                try fm.createDirectory(at:sources[i],withIntermediateDirectories:false)
+                try fm.createDirectory(at:targets[i],withIntermediateDirectories:false)
+                try put("keep-\(i)/independent.jpg",under:sources[i])
+            }
+            let initialFolder=sources[0].appendingPathComponent("Foto1")
+            try fm.createDirectory(at:initialFolder,withIntermediateDirectories:false)
+            for i in leafNames.indices {
+                let content=Data(repeating:UInt8(10+i),count:sizes[i])
+                original[leafNames[i]]=content
+                try content.write(to:initialFolder.appendingPathComponent(leafNames[i]))
+                // Non-future mtime, unchanged file is distinguishable by content.
+            }
+            if mode=="collision" {
+                try put("Foto1-/existing.jpg",under:sources[1])
+            }
+            let inv=try LocalInventory(path:path),j=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inv.experimentalSourceNameLineage=false
+            inv.experimentalLineageQueueProtection=false
+            inv.experimentalSelectiveNameExceptions=true
+            j.experimentalSourceNameLineage=false
+            let maps=try ids.indices.map{try MountedFolderMapping(rootID:ids[$0],source:sources[$0],target:targets[$0])}
+            for i in 0..<2 {_=try inv.reconcile(rootID:ids[i],root:sources[i],origin:.initialInventory)}
+            try j.verifyDirectoryBindings(maps,allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:maps)
+            try audit(session,.quick)
+            let ready=expectation(description:"Photo workflow monitor ready")
+            ready.assertForOverFulfill=false
+            let monitor=LocalMonitorService { u in if u.monitoring {ready.fulfill()} }
+            monitor.start(roots:ids.indices.map{MonitorRoot(id:ids[$0],url:sources[$0])},databasePath:path)
+            defer {
+                monitor.stop()
+                let stopped=expectation(description:"Photo workflow monitor stopped")
+                monitor.afterStopped{stopped.fulfill()}
+                wait(for:[stopped],timeout:20)
+            }
+            wait(for:[ready],timeout:20)
+            XCTAssertTrue(monitor.safetyGate.isReady)
+            func eventually(_ query:String,_ expected:Int)throws {
+                let deadline=Date().addingTimeInterval(25)
+                while Date()<deadline {
+                    if monitor.safetyGate.isReady,(try? scalarForReproduction(path,query))==expected {
+                        Thread.sleep(forTimeInterval:0.35)
+                        if monitor.safetyGate.isReady,(try? scalarForReproduction(path,query))==expected {return}
+                    }
+                    Thread.sleep(forTimeInterval:0.1)
+                }
+                XCTAssertEqual(try scalarForReproduction(path,query),expected,query)
+                XCTAssertTrue(monitor.safetyGate.isReady)
+            }
+            func exists(_ root:Int,_ rel:String,_ yes:Bool=true)throws {
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='\(ids[root])' AND relative_path='\(rel)'",yes ? 1:0)
+            }
+            func absentScope(_ root:Int,_ rel:String)throws {
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='\(ids[root])' AND (relative_path='\(rel)' OR instr(relative_path,'\(rel)/')=1)",0)
+            }
+            func localNames(_ root:Int)throws->[IncompatibleName] {
+                try NameRectification.localMaintenanceRows(inv.incompatibleNames(rootID:ids[root],sourcePath:sources[root].path),journal:j)
+            }
+            func disk(_ root:URL)throws->[String:Data] {
+                var out:[String:Data]=[:]
+                func walk(_ dir:URL,_ prefix:String)throws {
+                    for u in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey]) {
+                        let p=prefix+u.lastPathComponent
+                        let v=try u.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+                        XCTAssertNotEqual(v.isSymbolicLink,true)
+                        if v.isDirectory==true {out[p+"/"]=Data();try walk(u,p+"/")}
+                        else {out[p]=try Data(contentsOf:u)}
+                    }
+                }
+                try walk(root,"")
+                return out
+            }
+            func worker()throws->MountedFolderCopyWorker {
+                let w=try MountedFolderCopyWorker(journal:j,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+                w.operationAllowed={monitor.safetyGate.isReady}
+                return w
+            }
+            let consent=try MirrorAuthorization.capture(journal:j,mappings:maps)
+            func cycle(_ label:String)throws {
+                let w=try worker()
+                let mirror=try MirrorDeletionWorker(journal:j,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
+                    policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                    authorization:consent,transferEngine:.rcloneDirect(helper))
+                mirror.operationAllowed={monitor.safetyGate.isReady}
+                try ordinaryCycle(j,maps[0],w,mirror,"photo-\(mode)-"+label,additionalMappings:[maps[1]])
+                let pending=try j.pending(limit:1000)
+                let active=try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception")
+                print("V0198_PHOTO mode=\(mode) phase=\(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count) guards=\(active)")
+                for job in pending {
+                    print("V0198_PHOTO_JOB mode=\(mode) phase=\(label) root=\(job.rootID) kind=\(job.kind) path=\(job.relativePath.debugDescription)")
+                }
+                if !pending.isEmpty || active>0 {try dumpState(path,j,"photo-\(mode)-"+label)}
+            }
+            func verifyExact(_ label:String)throws {
+                for i in 0..<2 {
+                    let actual=try disk(raws[i])
+                    XCTAssertEqual(actual,try disk(sources[i]),"\(mode) \(label) \(ids[i])")
+                    XCTAssertTrue(actual.keys.allSatisfy{WindowsPathSafety.validRelativePath($0.hasSuffix("/") ? String($0.dropLast()):$0)})
+                }
+                XCTAssertTrue(try j.pending(limit:1000).isEmpty,"\(mode) \(label)")
+                XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0)
+            }
+            try cycle("baseline");try verifyExact("baseline")
+            let retained=try disk(raws[0])
+            let independent=try disk(raws[1])
+            // Change JPG in place and PSD by replacement, like a save/export.
+            // Retain a DNG unchanged, and add an exported JPEG.
+            edited=original
+            let jpg=Data(repeating:0xA1,count:sizes[0]+37)
+            let psd=Data(repeating:0xC2,count:sizes[3]+53)
+            let fh=try FileHandle(forWritingTo:initialFolder.appendingPathComponent("front.jpg"))
+            try fh.truncate(atOffset:0);try fh.write(contentsOf:jpg);try fh.close()
+            try psd.write(to:initialFolder.appendingPathComponent("edit.psd"),options:.atomic)
+            edited["front.jpg"]=jpg;edited["edit.psd"]=psd
+            let exported=Data(repeating:0xEF,count:large ? 2_500_000:101)
+            try exported.write(to:initialFolder.appendingPathComponent("export.jpg"))
+            edited["export.jpg"]=exported
+            // Some real workdays delete an obsolete preview.
+            try fm.removeItem(at:initialFolder.appendingPathComponent("back.jpg"))
+            edited.removeValue(forKey:"back.jpg")
+            var spelling="Foto1",finalName="Foto1"
+            if mode=="before" {
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='prova1' AND relative_path='Foto1/edit.psd' AND file_size=\(psd.count)",1)
+                try fm.moveItem(at:initialFolder.appendingPathComponent("front.jpg"),to:initialFolder.appendingPathComponent("front?.jpg"))
+                try fm.moveItem(at:initialFolder,to:sources[0].appendingPathComponent("Foto1 "))
+                spelling="Foto1 "
+                try exists(0,"Foto1 /front?.jpg")
+                try absentScope(0,"Foto1")
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova1' AND reason<>''",2)
+                try cycle("invalid-before-move")
+                XCTAssertEqual(try disk(raws[0]),retained)
+                edited["front-.jpg"]=edited.removeValue(forKey:"front.jpg")
+            }
+            // No sync of the compatible edits before this move.
+            try fm.moveItem(at:sources[0].appendingPathComponent(spelling),to:sources[1].appendingPathComponent(spelling))
+            try absentScope(0,spelling)
+            try exists(1,spelling+"/edit.psd")
+            try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='prova2' AND relative_path='\(spelling)/edit.psd' AND file_size=\(psd.count)",1)
+            if mode=="after" || mode=="collision" {
+                try fm.moveItem(at:sources[1].appendingPathComponent(spelling+"/export.jpg"),to:sources[1].appendingPathComponent(spelling+"/export.jpg "))
+                try fm.moveItem(at:sources[1].appendingPathComponent(spelling),to:sources[1].appendingPathComponent("Foto1."))
+                spelling="Foto1.";finalName="Foto1-"
+                try exists(1,"Foto1./export.jpg ")
+                try absentScope(1,"Foto1")
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova2' AND reason<>''",2)
+            }
+            // An ordinary cycle is allowed to see invalid names before the
+            // operator approves rectification. Never delete the previous
+            // server copy while the new mapping has unresolved uploads.
+            if mode=="before" || mode=="after" || mode=="collision" {
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova1' AND reason<>''",0)
+                try cycle("invalid-after-move")
+                XCTAssertEqual(try disk(raws[0]),retained)
+                XCTAssertEqual(try disk(raws[1]),independent)
+                XCTAssertTrue(try j.pending().contains{$0.rootID=="prova2" && $0.kind == .upsert})
+                let names=try localNames(1)
+                XCTAssertEqual(names.count,2)
+                if mode=="collision" {
+                    // Corrected folder name already occupied on the new
+                    // source. A collision must not merge or overwrite it.
+                    let old=try disk(sources[1])
+                    let result=try monitor.rectifyQueuedNames(names.filter{$0.relativePath=="Foto1."},pendingOnly:false,shouldContinue:{true})
+                    XCTAssertEqual(result.sourceRenamed,0)
+                    XCTAssertEqual(try disk(sources[1]),old)
+                    try cycle("collision-held")
+                    XCTAssertEqual(try disk(raws[0]),retained)
+                    XCTAssertEqual(try disk(raws[1]),independent)
+                    finalName="Foto1-finished"
+                    try fm.moveItem(at:sources[1].appendingPathComponent(spelling),to:sources[1].appendingPathComponent(finalName))
+                    try exists(1,finalName+"/export.jpg ")
+                    try absentScope(1,spelling)
+                    try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova2' AND reason<>''",1)
+                }
+                let remaining=try localNames(1)
+                let result=try monitor.rectifyQueuedNames(remaining,pendingOnly:false,shouldContinue:{true})
+                XCTAssertEqual(result.sourceRenamed,mode=="collision" ? 1:2)
+                XCTAssertEqual(result.failed,0)
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
+                try exists(1,finalName+"/edit.psd")
+                try exists(1,finalName+(mode=="before" ? "/front-.jpg":"/export.jpg"))
+                try absentScope(1,spelling)
+            }
+            // Force a copy-only page to exercise copy-before-delete while
+            // there are still new files in the queue, not a second archive audit.
+            let partial=try worker().runOnce(enabled:true,maxJobs:1)
+            XCTAssertEqual(partial.failed,0)
+            XCTAssertEqual(try disk(raws[0]),retained,"Old copy survives incomplete new upload")
+            XCTAssertFalse(try j.pendingUploads(limit:1).isEmpty)
+            try cycle("first-final")
+            let actual=try disk(raws[1].appendingPathComponent(finalName))
+            XCTAssertEqual(actual,edited,"Edited JPEG/PSD, unchanged DNG, export and removed preview")
+            XCTAssertFalse(fm.fileExists(atPath:raws[0].appendingPathComponent("Foto1").path))
+            try verifyExact("first-final")
+            try cycle("idle");try verifyExact("idle")
+            if mode=="roundtrip" {
+                // User reopens the finished work and moves it back with a
+                // newly invalid name. Repeat the same protection in reverse.
+                try fm.moveItem(at:sources[1].appendingPathComponent(finalName),to:sources[0].appendingPathComponent("Foto1 "))
+                try absentScope(1,finalName);try exists(0,"Foto1 /edit.psd")
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova1' AND reason<>''",1)
+                let held=try disk(raws[1])
+                try cycle("return-invalid")
+                XCTAssertEqual(try disk(raws[1]),held)
+                let result=try monitor.rectifyQueuedNames(localNames(0),pendingOnly:false,shouldContinue:{true})
+                XCTAssertEqual(result.sourceRenamed,1);XCTAssertEqual(result.failed,0)
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
+                try exists(0,"Foto1/edit.psd");try absentScope(0,"Foto1 ")
+                try cycle("return-final");try verifyExact("return-final")
+                XCTAssertEqual(try disk(raws[0].appendingPathComponent("Foto1")),edited)
+                try cycle("return-idle");try verifyExact("return-idle")
+            }
+        }
+    }
+
+    func testV0198PhotoWorkflowRealisticLocal()throws {try photoWorkflowCrossRoot("realistic",smb:false)}
+    func testV0198PhotoWorkflowRealisticSMB()throws {try photoWorkflowCrossRoot("realistic",smb:true)}
+    func testV0198PhotoWorkflowBeforeLocal()throws {try photoWorkflowCrossRoot("before",smb:false)}
+    func testV0198PhotoWorkflowBeforeSMB()throws {try photoWorkflowCrossRoot("before",smb:true)}
+    func testV0198PhotoWorkflowAfterLocal()throws {try photoWorkflowCrossRoot("after",smb:false)}
+    func testV0198PhotoWorkflowAfterSMB()throws {try photoWorkflowCrossRoot("after",smb:true)}
+    func testV0198PhotoWorkflowCollisionLocal()throws {try photoWorkflowCrossRoot("collision",smb:false)}
+    func testV0198PhotoWorkflowCollisionSMB()throws {try photoWorkflowCrossRoot("collision",smb:true)}
+    func testV0198PhotoWorkflowRoundtripLocal()throws {try photoWorkflowCrossRoot("roundtrip",smb:false)}
+    func testV0198PhotoWorkflowRoundtripSMB()throws {try photoWorkflowCrossRoot("roundtrip",smb:true)}
+
     func testV0198UserInitialSMB()throws {try userTwoSourceScenario("initial",smb:true)}
     func testV0198UserBeforeFirstSMB()throws {try userTwoSourceScenario("before-first",smb:true)}
     func testV0198UserPublishedSMB()throws {try userTwoSourceScenario("published",smb:true)}
