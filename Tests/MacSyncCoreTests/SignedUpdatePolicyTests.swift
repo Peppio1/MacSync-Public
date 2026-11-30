@@ -25,6 +25,11 @@ final class SignedUpdatePolicyTests: XCTestCase {
     }
 
     func testV0194RollbackOnlySupportsPinnedPredecessor() throws {
+        let current=try XCTUnwrap(SignedRollbackPackage.previous(for:"0.19.6"))
+        XCTAssertEqual(current.version,"0.19.5")
+        XCTAssertEqual(current.build,"203")
+        XCTAssertEqual(current.byteCount,76_844_080)
+        XCTAssertEqual(current.sha256,"83a33095496c1b0789d11fd052aceb84a401750ccfa3bea9667ca6f25687d4d2")
         let package=try XCTUnwrap(SignedRollbackPackage.previous(for:"0.19.4"))
         XCTAssertEqual(package.version,"0.19.3")
         XCTAssertEqual(package.build,"201")
