@@ -6,6 +6,20 @@ import XCTest
 /// Reproduction only, no production changes. Failures are expected evidence.
 final class RealNameReproductionTests: XCTestCase {
     private let fm=FileManager.default
+    private func scalarForReproduction(_ path:String,_ sql:String)throws->Int {
+        var handle:OpaquePointer?
+        guard sqlite3_open_v2(path,&handle,SQLITE_OPEN_READONLY,nil)==SQLITE_OK,let db=handle else {
+            throw JournalError.database("Diagnostic open failed")
+        }
+        defer {sqlite3_close(db)}
+        var stmt:OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK,let q=stmt else {
+            throw JournalError.database(String(cString:sqlite3_errmsg(db)))
+        }
+        defer {sqlite3_finalize(q)}
+        guard sqlite3_step(q)==SQLITE_ROW else {throw JournalError.database("Diagnostic scalar failed")}
+        return Int(sqlite3_column_int64(q,0))
+    }
     private func dumpState(_ path:String,_ journal:ChangeJournal,_ label:String)throws {
         let jobs=try journal.pending(limit:1000)
         print("NAME_REPRO phase=\(label) pending=\(jobs.count) deletes=\(jobs.filter{$0.kind == .delete}.count)")
@@ -137,6 +151,7 @@ final class RealNameReproductionTests: XCTestCase {
             XCTAssertEqual(copied.failed,0)
             if targeted && legacyVisible {try put(bad[0]+"/legacy-preserve.jpg",under:raw)}
             if targeted {
+                let pendingBefore=try journal.pending(limit:1000).filter{$0.kind == .delete}.count
                 var probes:[String]=[],localItems=0,remoteItems=0
                 let retired=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:journal.queueSequence(),
                     onProbe:{name,a,b in probes.append(name);localItems+=a;remoteItems+=b})
@@ -148,8 +163,13 @@ final class RealNameReproductionTests: XCTestCase {
                     XCTAssertFalse(try journal.pending().isEmpty)
                     XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(bad[0]+"/legacy-preserve.jpg").path))
                 } else {
-                    XCTAssertEqual(retired,preexisting ? 17:13)
+                    // Prevention can eliminate DELETE generation entirely;
+                    // retain strict accounting for every DELETE that did exist.
+                    XCTAssertEqual(retired,pendingBefore)
+                    if preexisting { XCTAssertEqual(pendingBefore,17) }
+                    else { XCTAssertLessThanOrEqual(pendingBefore,13) }
                     XCTAssertTrue(try journal.pending().isEmpty,"REPRO: same-cycle targeted retirement, no post-copy archive audit")
+                    XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0,"No active exception after proven corrected copy")
                 }
                 if !legacyVisible {
                     let again=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:journal.queueSequence(),onProbe:{_,_,_ in XCTFail("Unexpected repeat probe")})

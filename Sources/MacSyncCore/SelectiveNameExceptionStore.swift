@@ -1565,9 +1565,11 @@ enum SelectiveNameExceptionStore {
             WHERE e.root_id=?1 AND e.source_binding=?2 AND e.target_binding=?3
               AND e.state='moved' AND e.identity IS NOT NULL AND e.observed_sequence IS NOT NULL
               AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
-              AND EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.kind='delete'
+              AND (EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.kind='delete'
                 AND c.completed=0 AND c.id<=?4 AND (c.relative_path=e.original_path OR
                     (c.relative_path>=e.original_path||'/' AND c.relative_path<e.original_path||'0')))
+                OR EXISTS(SELECT 1 FROM selective_retired_invalid r WHERE r.exception_id=e.id
+                    AND r.path=e.original_path AND r.identity=e.identity))
             ORDER BY e.id;
             """)
         defer {sqlite3_finalize(q)}
@@ -1700,6 +1702,26 @@ enum SelectiveNameExceptionStore {
                 AND later.relative_path=q.relative_path AND later.id>q.id);
             """)
         defer {sqlite3_finalize(fresh)}
+        // A completely prevented DELETE set can leave an active exception.
+        // Release it only after the same stable subtree proof, with an exact
+        // retired-invalid root receipt, existing literal quarantine, no
+        // pending old-prefix jobs and a current completed new-root upload.
+        let prevented=try prepare(db,"""
+            SELECT 1 FROM selective_name_exception e
+            JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=e.original_path AND r.identity=e.identity
+            JOIN selective_smb_quarantine h ON h.root_id=e.root_id AND h.path=e.original_path
+            WHERE e.id=?1
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                AND (c.relative_path=e.original_path OR
+                  (c.relative_path>=e.original_path||'/' AND c.relative_path<e.original_path||'0')))
+              AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                WHERE c.root_id=e.root_id AND c.relative_path=e.current_path
+                  AND c.id>e.observed_sequence AND c.id<=?2 AND c.completed=1 AND c.kind='upsert'
+                  AND c.origin IN ('source_monitor','archive_audit')
+                  AND NOT EXISTS(SELECT 1 FROM change_queue newer WHERE newer.root_id=c.root_id
+                    AND newer.relative_path=c.relative_path AND newer.id>c.id));
+            """)
+        defer {sqlite3_finalize(prevented)}
         let quarantine=try prepare(db,"INSERT OR IGNORE INTO selective_smb_quarantine(root_id,path,folded) VALUES(?,?,?);")
         defer {sqlite3_finalize(quarantine)}
         let acknowledge=try prepare(db,"UPDATE change_queue SET completed=1 WHERE id=? AND completed=0 AND kind='delete' AND origin='source_monitor';")
@@ -1761,7 +1783,19 @@ enum SelectiveNameExceptionStore {
             }
             guard rc==SQLITE_DONE else {throw fail(db)}
             sqlite3_reset(fresh)
-            guard safe,!jobs.isEmpty else {continue}
+            guard safe else {continue}
+            if jobs.isEmpty {
+                // A zero-job release is only needed when the scanner proved
+                // the new exact subtree and prevention already quarantined
+                // the old spelling. It must not consume unknown history.
+                guard streamedProof != nil else {continue}
+                sqlite3_reset(prevented);sqlite3_clear_bindings(prevented)
+                guard sqlite3_bind_int64(prevented,1,id)==SQLITE_OK,
+                      sqlite3_bind_int64(prevented,2,throughID)==SQLITE_OK else {throw fail(db)}
+                let proof=sqlite3_step(prevented)
+                guard proof==SQLITE_ROW || proof==SQLITE_DONE else {throw fail(db)}
+                guard proof==SQLITE_ROW else {continue}
+            }
             // Preserve a durable literal-only veto, even on local targets.
             // A hidden or subsequently reappearing legacy object must not
             // become eligible for removal just because the queue was closed.

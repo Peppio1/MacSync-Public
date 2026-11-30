@@ -207,7 +207,32 @@ final class V0196FinalValidationTests:XCTestCase {
             let copy=try worker(j,map,path).runCycle(enabled:true,shouldContinue:{monitor.safetyGate.isReady})
             XCTAssertEqual(copy.failed,0)
             try eventually("SELECT COUNT(*) FROM change_queue WHERE completed=0 AND kind='upsert'",0)
-            _=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),shouldContinue:{monitor.safetyGate.isReady})
+            let retired=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),shouldContinue:{monitor.safetyGate.isReady})
+            let residual=try j.pending(limit:1000)
+            print("V0197_REAL_MONITOR retired=\(retired) pending=\(residual.count) gate=\(monitor.safetyGate.isReady)")
+            for job in residual {
+                print("V0197_REAL_MONITOR_JOB id=\(job.id) kind=\(job.kind) path=\(job.relativePath.debugDescription)")
+            }
+            var h:OpaquePointer?
+            if sqlite3_open_v2(path,&h,SQLITE_OPEN_READONLY,nil)==SQLITE_OK,let db=h {
+                defer {sqlite3_close(db)}
+                for sql in ["SELECT id,original_path,current_path,state,observed_sequence FROM selective_name_exception ORDER BY id",
+                            "SELECT exception_id,path FROM selective_name_guard ORDER BY exception_id,path",
+                            "SELECT exception_id,path FROM selective_retired_invalid ORDER BY exception_id,path",
+                            "SELECT root_id,path FROM selective_smb_quarantine ORDER BY root_id,path",
+                            "SELECT job_id,path FROM selective_invalid_upload ORDER BY job_id"] {
+                    var stmt:OpaquePointer?
+                    if sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK,let q=stmt {
+                        while sqlite3_step(q)==SQLITE_ROW {
+                            let fields=(0..<sqlite3_column_count(q)).map { col in
+                                sqlite3_column_text(q,col).map{String(cString:$0)} ?? "NULL"
+                            }
+                            print("V0197_REAL_MONITOR_SQL \(fields)")
+                        }
+                        sqlite3_finalize(q)
+                    }
+                }
+            }
             XCTAssertEqual(try pendingDeletes(path),0)
             for name in ["newfolder/child.jpg","end.jpg","point.jpg-","allowed .jpg","keep.jpg"] {
                 XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent(name)),Data([37,42]))

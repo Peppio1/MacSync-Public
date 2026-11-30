@@ -1,0 +1,26 @@
+name: MacSync v0.19.7 targeted FSEvents and obsolete-guard refinement
+on:
+  push:
+    branches: [probe-v0197-fsevents-refinement]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  focused-local:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Real FSEvents and prevented-delete guard lifetime
+        run: swift test -Xswiftc -warnings-as-errors --filter 'V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal|RealNameReproductionTests/testTargeted.*Local'
+      - name: Same-cycle deletion and preserved protection
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*Local|V0196FinalValidationTests/testTargetedMutationAndLegacySafetyLocal|SelectiveNameExceptionTests/testProvenNewInvalidJobsRetireWithoutInventingDeletes|SelectiveNameExceptionTests/testActualDeletionAfterProvenInvalidExcursionRetainsLiteralVeto|SelectiveNameExceptionTests/testInterruptedCorrectedPublicationKeepsOldCopyUntilRecovery'
