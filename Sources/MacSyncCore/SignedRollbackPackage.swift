@@ -11,6 +11,10 @@ public struct SignedRollbackPackage: Equatable, Sendable {
     public let sha256:String
 
     public static func previous(for installed:String) -> Self? {
+        if installed == "0.19.7" {
+            return .init(version:"0.19.6",build:"204",byteCount:76_982_063,
+                sha256:"935dc47bb1bf8f5730342e33dc48c44d9f4129341b947c545019a64c0bf495c3")
+        }
         if installed == "0.19.6" {
             return .init(version:"0.19.5",build:"203",byteCount:76_844_080,
                 sha256:"83a33095496c1b0789d11fd052aceb84a401750ccfa3bea9667ca6f25687d4d2")

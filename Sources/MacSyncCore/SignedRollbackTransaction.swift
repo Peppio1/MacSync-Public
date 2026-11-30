@@ -210,7 +210,10 @@ public enum SignedRollbackTransaction {
         // queue row and guard on this supported downgrade; the older
         // engine already enforces these vetoes. Older pairs still require
         // their existing conservative projection and archive.
-        if !(installed=="0.19.6" && package.version=="0.19.5") {
+        // v0.19.7 adds no durable tables or columns; retain the complete
+        // database for its pinned v0.19.6 predecessor as well.
+        if !((installed=="0.19.7" && package.version=="0.19.6") ||
+             (installed=="0.19.6" && package.version=="0.19.5")) {
             try preparePredecessorDatabase(database:current,allowProtectedDeletions:true)
         }
         _ = try ApplicationRollback.replaceApplication(target:target,backup:candidate) {

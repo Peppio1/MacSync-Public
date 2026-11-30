@@ -99,7 +99,8 @@ int main(int argc, const char **argv) {
         NSString *build = env[@"MACSYNC_RECOVERY_LAB_CANDIDATE_BUILD"] ?: @"184";
         if (!(([version isEqualToString:@"0.18.4"] && [build isEqualToString:@"184"]) ||
               ([version isEqualToString:@"0.19.5"] && [build isEqualToString:@"203"]) ||
-              ([version isEqualToString:@"0.19.6"] && [build isEqualToString:@"204"]))) {
+              ([version isEqualToString:@"0.19.6"] && [build isEqualToString:@"204"]) ||
+              ([version isEqualToString:@"0.19.7"] && [build isEqualToString:@"205"]))) {
             fprintf(stderr, "LAB: unsupported version/build pair %s/%s\n", version.UTF8String, build.UTF8String);
             return 7;
         }
