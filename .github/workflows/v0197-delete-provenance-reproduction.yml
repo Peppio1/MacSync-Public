@@ -1,4 +1,4 @@
-name: MacSync v0.19.7 candidate deletion provenance verification
+name: MacSync v0.19.7 same-cycle and extended safety validation
 on:
   push:
     branches: [probe-v0197-delete-provenance]
@@ -7,8 +7,8 @@ permissions:
   contents: read
 jobs:
   local:
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     env:
       MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
     steps:
@@ -19,9 +19,18 @@ jobs:
           echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
       - name: Candidate native excursion and ordinary removals
         run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*Local'
+      - name: Mirror safety, multi-root isolation, cancellation and authorization
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'MirrorDeletionTests|QueueCompletionLedgerTests'
+      - name: Real FSEvents, selective provenance, restart and interrupted publication
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests|FSEventsWatcherTests|V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal|V0196FinalValidationTests/testTargetedMutationAndLegacySafetyLocal|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy|ChecklistCompletionTests/testCaseOnlyDataSafetyLocal'
+      - name: Existing archive and targeted reconciliation regression
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testTargeted.*Local|RealNameReproductionTests/testFileNamesLocal|ArchiveAuditAndHistoryTests'
   smb:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
       MACSYNC_V0192_REQUIRE_SMB: '1'
@@ -40,6 +49,14 @@ jobs:
         run: bash scripts/ci/prepare-local-samba.sh
       - name: Candidate SMB excursion and ordinary removals
         run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*SMB|RealNameReproductionTests/testFileNamesSMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected'
+      - name: Existing SMB protection and targeted reconciliation regression
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testTargeted.*SMB|SelectiveNameExceptionSMBTests|SMBV0192DeletionValidationTests|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries|ChecklistCompletionTests/testCaseOnlyDataSafetySMB'
+      - name: Real dismount and same-share remount
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
       - name: Cleanup disposable share
         if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
