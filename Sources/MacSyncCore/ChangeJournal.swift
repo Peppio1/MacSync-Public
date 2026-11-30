@@ -2313,6 +2313,10 @@ public final class ChangeJournal {
             try SourceNameLineageStore.resolveMissing(connection,root:rootID,rows:rows,shouldContinue:shouldContinue)
             if try queueRebuildToken() == nil {
                 try SelectiveNameExceptionStore.resolveSimpleDisappearances(connection,root:rootID,rows:rows,verifiedTarget:verifiedTarget,shouldContinue:shouldContinue)
+                if let verifiedTarget,try mirrorBlockReason()==nil {
+                    try SelectiveNameExceptionStore.resolveRecreatedDirectories(connection,root:rootID,rows:rows,
+                        verifiedTarget:verifiedTarget,throughID:snapshot.sequence,shouldContinue:shouldContinue)
+                }
                 if let verifiedTarget,!ordinaryTargets.isEmpty {
                     try SelectiveNameExceptionStore.resolveOrdinaryMoves(connection,root:rootID,sourceRows:rows,
                         targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,
