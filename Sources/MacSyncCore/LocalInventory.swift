@@ -94,7 +94,8 @@ public enum LocalScanner {
                             onItem: (TrackedItem) -> Void = { _ in },
                             onPOSIXMetadataTiming: (DiagnosticTiming)->Void = { _ in },
                             measurePOSIXMetadata: Bool = false,
-                            collectSourceLineageIdentity: Bool = false) throws -> [TrackedItem] {
+                            collectSourceLineageIdentity: Bool = false,
+                            retainRows: Bool = true) throws -> [TrackedItem] {
         var metadataTiming=DiagnosticTiming()
         defer { if measurePOSIXMetadata { onPOSIXMetadataTiming(metadataTiming) } }
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
@@ -226,7 +227,7 @@ public enum LocalScanner {
                 verificationFingerprint: verificationFingerprint
             )
             item.sourceLineageIdentity = sourceIdentity
-            found.append(item)
+            if retainRows { found.append(item) }
             onItem(item)
             return kind
         }

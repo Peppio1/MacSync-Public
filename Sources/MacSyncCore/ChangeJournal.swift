@@ -2370,6 +2370,8 @@ public final class ChangeJournal {
               try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
               try pendingUploads(limit:1).isEmpty,shouldContinue() else {return 0}
         var total=0
+        var stagingReady=false
+        defer {if stagingReady {try? execute("DROP TABLE IF EXISTS temp.rectified_cycle_probe;")}}
         for map in mappings {
             guard shouldContinue() else {throw SeedVerificationError.cancelled}
             guard ["apfs","hfs","smbfs"].contains(map.targetVolume.fileSystem.lowercased()) else {continue}
@@ -2380,6 +2382,16 @@ public final class ChangeJournal {
             let candidates=try SelectiveNameExceptionStore.invalidMoveCandidates(connection,root:map.rootID,
                 source:sourceBinding,target:targetBinding,throughID:throughID)
             if candidates.isEmpty {continue}
+            if !stagingReady {
+                try execute("""
+                    CREATE TEMP TABLE IF NOT EXISTS rectified_cycle_probe(
+                        side INTEGER NOT NULL,path TEXT NOT NULL COLLATE BINARY,kind TEXT NOT NULL,
+                        size INTEGER NOT NULL,modified REAL NOT NULL,stamp TEXT,identity BLOB,
+                        PRIMARY KEY(side,path)
+                    ) WITHOUT ROWID;
+                    """)
+                stagingReady=true
+            }
             let nativeTarget=map.targetVolume.fileSystem.lowercased() != "smbfs"
             // Resolve every ancestor by exact spelling; never follow an
             // equivalent SMB alias or a symlink. Old name must not be visible.
@@ -2423,26 +2435,21 @@ public final class ChangeJournal {
                 guard let snapshot=try lineageAbsenceSnapshot(rootID:map.rootID) else {continue}
                 let tick=ProcessInfo.processInfo.systemUptime
                 var sourceCount=0,targetCount=0
-                let maxItems=5000
-                let sourceRows:[TrackedItem],targetRows:[TrackedItem]
+                try execute("DELETE FROM temp.rectified_cycle_probe;")
                 do {
                     guard let src=try paths(map.source,candidate,native:true),
                           let dst=try paths(map.target,candidate,native:nativeTarget) else {continue}
-                    sourceRows=try LocalScanner.scan(root:map.source,subtree:src,excludeManaged:true,
-                        shouldContinue:{shouldContinue() && sourceCount<maxItems},onItem:{_ in sourceCount+=1},
-                        collectSourceLineageIdentity:true)
-                    targetRows=try LocalScanner.scan(root:map.target,subtree:dst,excludeManaged:true,preferPOSIXMetadata:true,
-                        shouldContinue:{shouldContinue() && targetCount<maxItems},onItem:{_ in targetCount+=1})
-                    guard sourceCount<maxItems,targetCount<maxItems,!sourceRows.isEmpty,!targetRows.isEmpty,
+                    sourceCount=try stageRectifiedSubtree(root:map.source,subtree:src,side:0,shouldContinue:shouldContinue)
+                    targetCount=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue)
+                    guard sourceCount>0,sourceCount==targetCount,
                           try paths(map.source,candidate,native:true) != nil,
                           try paths(map.target,candidate,native:nativeTarget) != nil,
                           try DirectoryBinding.encoded(map.source)==sourceBinding,
                           try DirectoryBinding.encoded(map.target)==targetBinding else {continue}
                 } catch SeedVerificationError.cancelled {
-                    if !shouldContinue() {throw SeedVerificationError.cancelled}
-                    continue // bounded probe; manual Quick remains available.
+                    throw SeedVerificationError.cancelled
                 } catch {continue} // I/O uncertainty is not absence.
-                onProbe?(candidate.new,sourceRows.count,targetRows.count)
+                onProbe?(candidate.new,sourceCount,targetCount)
                 // No SMB I/O while SQLite owns the writer. Compare only the
                 // indexed live subtree; revalidate exact local identities and
                 // require the same monitor checkpoint/queue high-water mark.
@@ -2454,10 +2461,18 @@ public final class ChangeJournal {
                        try pendingUploads(limit:1).isEmpty,
                        try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.old),
                        try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.new),
-                       try inventoryMatchesRectifiedSubtree(rootID:map.rootID,path:candidate.new,rows:sourceRows,shouldContinue:shouldContinue) {
+                       try streamedRectifiedSubtreeMatches(rootID:map.rootID,path:candidate.new,count:sourceCount,shouldContinue:shouldContinue) {
+                        let exists=try prepare("SELECT 1 FROM temp.rectified_cycle_probe WHERE side=0 AND path=?;")
+                        defer {sqlite3_finalize(exists)}
                         count=try SelectiveNameExceptionStore.retireAuditedInvalidMoves(connection,root:map.rootID,
-                            source:sourceBinding,target:targetBinding,sourceRows:sourceRows,targetRows:targetRows,
-                            onlyExceptionID:candidate.id,throughID:throughID,shouldContinue:shouldContinue)
+                            source:sourceBinding,target:targetBinding,sourceRows:[],targetRows:[],
+                            onlyExceptionID:candidate.id,throughID:throughID,streamedProof:{ path in
+                                sqlite3_reset(exists);sqlite3_clear_bindings(exists)
+                                try self.bind(path,at:1,in:exists)
+                                let rc=sqlite3_step(exists)
+                                guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw self.databaseFailure()}
+                                return rc==SQLITE_ROW
+                            },shouldContinue:shouldContinue)
                     }
                     guard shouldContinue() else {throw SeedVerificationError.cancelled}
                     try execute("COMMIT;")
@@ -2474,34 +2489,120 @@ public final class ChangeJournal {
         return total
     }
 
-    private func inventoryMatchesRectifiedSubtree(rootID:String,path:String,rows:[TrackedItem],shouldContinue:()->Bool)throws->Bool {
-        var index:[Data:TrackedItem]=[:]
-        for row in rows {
-            guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            guard index.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return false}
-        }
+    // Ephemeral evidence on the journal's own SQLite connection. The
+    // TEMP database is never a durable authorization or a resume checkpoint.
+    // Scan callbacks buffer at most 256 records; no main DB writer is held
+    // while reading SMB. A failed/interrupted scan discards the entire proof.
+    private func stageRectifiedSubtree(root:URL,subtree:URL,side:Int32,
+        shouldContinue:()->Bool)throws->Int {
         let q=try prepare("""
-            SELECT relative_path,kind,file_size,modified_at,change_stamp,lineage_observed_identity
-            FROM file_inventory WHERE root_id=?1 AND (relative_path=?2 OR (relative_path>=?3 AND relative_path<?4));
+            INSERT INTO temp.rectified_cycle_probe(side,path,kind,size,modified,stamp,identity)
+            VALUES(?,?,?,?,?,?,?);
             """)
         defer {sqlite3_finalize(q)}
-        try bind(rootID,at:1,in:q);try bind(path,at:2,in:q);try bind(path+"/",at:3,in:q);try bind(path+"0",at:4,in:q)
-        var rc=sqlite3_step(q),count=0
-        while rc==SQLITE_ROW {
+        var buffer:[TrackedItem]=[]
+        buffer.reserveCapacity(256)
+        var count=0
+        var failure:Error?
+        var validation=WindowsPathSafety.ComponentValidationCache()
+        func flush()throws {
+            guard !buffer.isEmpty else {return}
             guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            let key=Data(columnText(q,at:0).utf8)
-            guard let row=index[key],let identity=row.sourceLineageIdentity,
-                  row.kind==columnText(q,at:1),sqlite3_column_bytes(q,5)==33,
-                  let ptr=sqlite3_column_blob(q,5),
-                  try SourceNameLineageStore.identityBytes(identity)==Data(bytes:ptr,count:33) else {return false}
-            if row.kind=="file" {
-                guard row.size==sqlite3_column_int64(q,2),abs(row.modifiedAt-sqlite3_column_double(q,3))<0.002,
-                      let stamp=row.changeStamp,stamp==columnText(q,at:4) else {return false}
+            // Only temporary-table writes in this transaction.
+            try execute("SAVEPOINT rectified_probe_batch;")
+            do {
+                for row in buffer {
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    guard validation.validPath(row.relativePath),
+                          row.kind=="file" || row.kind=="directory" else {
+                        throw JournalError.database("Uncertain rectified subtree")
+                    }
+                    sqlite3_reset(q);sqlite3_clear_bindings(q)
+                    guard sqlite3_bind_int(q,1,side)==SQLITE_OK,
+                          sqlite3_bind_int64(q,4,row.size)==SQLITE_OK,
+                          sqlite3_bind_double(q,5,row.modifiedAt)==SQLITE_OK else {throw databaseFailure()}
+                    try bind(row.relativePath,at:2,in:q)
+                    try bind(row.kind,at:3,in:q)
+                    if let stamp=row.changeStamp {try bind(stamp,at:6,in:q)}
+                    else {guard sqlite3_bind_null(q,6)==SQLITE_OK else {throw databaseFailure()}}
+                    if side==0 {
+                        guard let identity=row.sourceLineageIdentity else {throw JournalError.database("Missing local identity")}
+                        let bytes=try SourceNameLineageStore.identityBytes(identity)
+                        let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+                        let status=bytes.withUnsafeBytes {sqlite3_bind_blob(q,7,$0.baseAddress,Int32($0.count),transient)}
+                        guard status==SQLITE_OK else {throw databaseFailure()}
+                    } else {guard sqlite3_bind_null(q,7)==SQLITE_OK else {throw databaseFailure()}}
+                    guard sqlite3_step(q)==SQLITE_DONE else {throw databaseFailure()}
+                    count+=1
+                }
+                sqlite3_reset(q)
+                try execute("RELEASE rectified_probe_batch;")
+                buffer.removeAll(keepingCapacity:true)
+            } catch {
+                sqlite3_reset(q)
+                try? execute("ROLLBACK TO rectified_probe_batch;")
+                try? execute("RELEASE rectified_probe_batch;")
+                throw error
             }
-            count+=1;rc=sqlite3_step(q)
         }
-        guard rc==SQLITE_DONE else {throw databaseFailure()}
-        return count==rows.count
+        do {
+            _=try LocalScanner.scan(root:root,subtree:subtree,excludeManaged:true,
+                preferPOSIXMetadata:side==1,
+                shouldContinue:{shouldContinue() && failure==nil},
+                onItem:{row in
+                    guard failure==nil else {return}
+                    buffer.append(row)
+                    if buffer.count==256 {
+                        do {try flush()} catch {failure=error}
+                    }
+                },collectSourceLineageIdentity:side==0,retainRows:false)
+        } catch {
+            if let failure {throw failure}
+            throw error
+        }
+        if let failure {throw failure}
+        try flush()
+        return count
+    }
+
+    private func streamedRectifiedSubtreeMatches(rootID:String,path:String,count:Int,
+        shouldContinue:()->Bool)throws->Bool {
+        guard shouldContinue(),count>0 else {return false}
+        // Both directions: identical exact paths, types, and file metadata.
+        // SQL checks are scoped to this temporary subtree, not the archive.
+        let pair=try prepare("""
+            SELECT 1 FROM temp.rectified_cycle_probe a
+            LEFT JOIN temp.rectified_cycle_probe b ON b.side=1 AND b.path=a.path
+            WHERE a.side=0 AND (b.path IS NULL OR a.kind<>b.kind
+                OR (a.kind='file' AND (a.size<>b.size OR abs(a.modified-b.modified)>2)))
+            LIMIT 1;
+            """)
+        defer {sqlite3_finalize(pair)}
+        let pairResult=sqlite3_step(pair)
+        guard pairResult==SQLITE_DONE || pairResult==SQLITE_ROW else {throw databaseFailure()}
+        guard pairResult==SQLITE_DONE,shouldContinue() else {return false}
+        let inventory=try prepare("""
+            SELECT 1 FROM temp.rectified_cycle_probe a
+            LEFT JOIN file_inventory f ON f.root_id=?1 AND f.relative_path=a.path
+            WHERE a.side=0 AND (f.relative_path IS NULL OR f.kind<>a.kind
+                OR f.lineage_observed_identity IS NOT a.identity
+                OR (a.kind='file' AND (f.file_size<>a.size OR abs(f.modified_at-a.modified)>=0.002
+                    OR f.change_stamp IS NOT a.stamp))) LIMIT 1;
+            """)
+        defer {sqlite3_finalize(inventory)}
+        try bind(rootID,at:1,in:inventory)
+        let result=sqlite3_step(inventory)
+        guard result==SQLITE_DONE || result==SQLITE_ROW else {throw databaseFailure()}
+        guard result==SQLITE_DONE,shouldContinue() else {return false}
+        let total=try prepare("""
+            SELECT COUNT(*) FROM file_inventory WHERE root_id=?1 AND
+              (relative_path=?2 OR (relative_path>=?3 AND relative_path<?4));
+            """)
+        defer {sqlite3_finalize(total)}
+        try bind(rootID,at:1,in:total);try bind(path,at:2,in:total)
+        try bind(path+"/",at:3,in:total);try bind(path+"0",at:4,in:total)
+        guard sqlite3_step(total)==SQLITE_ROW else {throw databaseFailure()}
+        return shouldContinue() && sqlite3_column_int64(total,0)==Int64(count)
     }
 
     func finishSelectiveAudit(mapping:MountedFolderMapping,sourceBinding:String,targetBinding:String,

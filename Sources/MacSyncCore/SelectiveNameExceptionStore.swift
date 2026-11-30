@@ -1549,7 +1549,8 @@ enum SelectiveNameExceptionStore {
     /// or newer event must leave the entire group untouched.
     static func retireAuditedInvalidMoves(_ db:OpaquePointer,root:String,source:String,target:String,
         sourceRows:[TrackedItem],targetRows:[TrackedItem],onlyExceptionID:Int64?=nil,
-        throughID:Int64=Int64.max,shouldContinue:()->Bool)throws->Int {
+        throughID:Int64=Int64.max,streamedProof:((String)throws->Bool)?=nil,
+        shouldContinue:()->Bool)throws->Int {
         guard try installed(db),try restorationInstalled(db),sqlite3_get_autocommit(db)==0,
               try !rootUncertain(db,root:root) else {return 0}
         let candidates=try prepare(db,"""
@@ -1579,20 +1580,31 @@ enum SelectiveNameExceptionStore {
         // Both actual snapshots, not their folded comparison keys. A single
         // visible incompatible path is enough to defer this narrow repair.
         var live:[Data:TrackedItem]=[:],remote:[Data:TrackedItem]=[:]
-        var validation=WindowsPathSafety.ComponentValidationCache()
-        for row in sourceRows {
-            guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            guard validation.validPath(row.relativePath),live.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return 0}
+        if streamedProof == nil {
+            var validation=WindowsPathSafety.ComponentValidationCache()
+            for row in sourceRows {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard validation.validPath(row.relativePath),live.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return 0}
+            }
+            for row in targetRows {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard validation.validPath(row.relativePath),remote.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return 0}
+            }
+            guard live.count==remote.count else {return 0}
+            for (path,row) in live {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard let dst=remote[path],row.kind==dst.kind,
+                      row.kind=="directory" || (row.kind=="file" && row.size==dst.size && abs(row.modifiedAt-dst.modifiedAt)<=2) else {return 0}
+            }
+        } else {
+            // The caller has verified the full staged subtree and inventory
+            // under this writer transaction. Never mix array and staged proof.
+            guard onlyExceptionID != nil,sourceRows.isEmpty,targetRows.isEmpty else {return 0}
         }
-        for row in targetRows {
-            guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            guard validation.validPath(row.relativePath),remote.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return 0}
-        }
-        guard live.count==remote.count else {return 0}
-        for (path,row) in live {
-            guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            guard let dst=remote[path],row.kind==dst.kind,
-                  row.kind=="directory" || (row.kind=="file" && row.size==dst.size && abs(row.modifiedAt-dst.modifiedAt)<=2) else {return 0}
+        func matched(_ path:String)throws->Bool {
+            if let streamedProof {return try streamedProof(path)}
+            let key=Data(path.utf8)
+            return live[key] != nil && remote[key] != nil
         }
         // A pre-binding initial observation can coexist with the bound move.
         // Accept only an inert twin of the same identity and literal path;
@@ -1645,7 +1657,7 @@ enum SelectiveNameExceptionStore {
         for (id,old,new,floor) in entries {
             guard shouldContinue() else {throw SeedVerificationError.cancelled}
             let oldKey=Data(old.utf8),newKey=Data(new.utf8)
-            guard live[newKey] != nil,remote[newKey] != nil,
+            guard try matched(new),
                   !newKey.starts(with:oldKey+Data([47])),!oldKey.starts(with:newKey+Data([47])) else {continue}
             // No other guard can be removed or weakened by this transaction.
             var group=Set([id])
@@ -1686,7 +1698,7 @@ enum SelectiveNameExceptionStore {
                     !(key==oldKey || key.starts(with:oldKey+Data([47]))) {
                     safe=false
                 } else if let next=String(data:newKey+Data(key.dropFirst(oldKey.count)),encoding:.utf8),
-                          live[Data(next.utf8)] != nil,remote[Data(next.utf8)] != nil {
+                          try matched(next) {
                     sqlite3_reset(fresh);sqlite3_clear_bindings(fresh)
                     try bind(root,1,fresh,db);try bind(next,2,fresh,db)
                     guard sqlite3_bind_int64(fresh,3,floor)==SQLITE_OK else {throw fail(db)}

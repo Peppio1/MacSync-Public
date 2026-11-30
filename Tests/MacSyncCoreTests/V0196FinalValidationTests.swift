@@ -136,7 +136,7 @@ final class V0196FinalValidationTests:XCTestCase {
     }
 
     #if !MACSYNC_V0196_BASELINE
-    func testLimit5001SafeQuickFallbackLocal()throws {
+    func testStreamed5001AndCancellationLocal()throws {
         try fixture { source,target,_,path in
             // 5,001 objects in one invalid subtree, NOT a speed benchmark.
             // Empty directories make the limit test inexpensive and exact.
@@ -149,14 +149,22 @@ final class V0196FinalValidationTests:XCTestCase {
             let copy=try worker(j,map,path).runCycle(enabled:true)
             XCTAssertEqual(copy.copied,5001);XCTAssertEqual(copy.failed,0)
             XCTAssertEqual(try pendingDeletes(path),5001)
-            let retired=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence())
-            XCTAssertEqual(retired,0)
+            let sequence=try j.queueSequence()
+            var checks=0
+            XCTAssertThrowsError(try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:sequence,
+                shouldContinue:{checks+=1;return checks<1500}))
             XCTAssertEqual(try pendingDeletes(path),5001)
+            let reopened=try ChangeJournal(path:path)
+            var visited=0
+            let retired=try reopened.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:sequence,
+                onProbe:{_,a,b in XCTAssertEqual(a,5001);visited+=b})
+            XCTAssertEqual(retired,5001)
+            XCTAssertEqual(visited,5001)
+            XCTAssertEqual(try pendingDeletes(path),0)
             XCTAssertEqual(try fm.contentsOfDirectory(atPath:target.appendingPathComponent("bulk").path).count,5000)
             _=try audit(session)
             XCTAssertEqual(try pendingDeletes(path),0)
-            XCTAssertEqual(try fm.contentsOfDirectory(atPath:target.appendingPathComponent("bulk").path).count,5000)
-            print("FINAL_LIMIT affected=5001 bounded_deferred=5001 quick_remaining=\(try pendingDeletes(path)) preserved=5001")
+            print("FINAL_STREAM affected=5001 cancelled_pending=5001 resumed=\(retired) pending=0 preserved=5001")
         }
     }
     func testRealFSEventsFileAndFolderRectificationLocal()throws {
