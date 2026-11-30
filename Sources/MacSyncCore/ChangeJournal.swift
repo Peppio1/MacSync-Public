@@ -2495,6 +2495,93 @@ public final class ChangeJournal {
         return total
     }
 
+
+    /// Inspect only the already-published new subtree of an exact reused
+    /// original. Existing staged comparison is reused; no archive scan,
+    /// no remote rename, no inferred absence, no deletion authorization.
+    func reconcileReusedOriginalsAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
+            shouldContinue:()->Bool)throws->[(rootID:String,path:String)] {
+        guard let connection,try SelectiveNameExceptionStore.installed(connection),
+              try queueRebuildToken()==nil,try mirrorBlockReason()==nil,shouldContinue() else {return []}
+        var released:[(rootID:String,path:String)]=[]
+        var stagingReady=false
+        defer {if stagingReady {try? execute("DROP TABLE IF EXISTS temp.rectified_cycle_probe;")}}
+        for map in mappings {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            guard ["apfs","hfs","smbfs"].contains(map.targetVolume.fileSystem.lowercased()) else {continue}
+            let source=try DirectoryBinding.encoded(map.source),target=try DirectoryBinding.encoded(map.target)
+            let candidates=try SelectiveNameExceptionStore.reusedMoveCandidates(connection,root:map.rootID,source:source,target:target,throughID:throughID)
+            if candidates.isEmpty {continue}
+            try verifyDirectoryBindings([map])
+            if !stagingReady {
+                try execute("""
+                    CREATE TEMP TABLE IF NOT EXISTS rectified_cycle_probe(
+                        side INTEGER NOT NULL,path TEXT NOT NULL COLLATE BINARY,kind TEXT NOT NULL,
+                        size INTEGER NOT NULL,modified REAL NOT NULL,stamp TEXT,identity BLOB,
+                        PRIMARY KEY(side,path)
+                    ) WITHOUT ROWID;
+                    """)
+                stagingReady=true
+            }
+            func exactSubtree(_ root:URL,_ path:String)throws->URL? {
+                var parent=root
+                let parts=path.split(separator:"/").map(String.init)
+                for (i,part) in parts.enumerated() {
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    let aliases=try FileManager.default.contentsOfDirectory(atPath:parent.path).filter{
+                        WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(part)
+                    }
+                    guard aliases.count==1,aliases[0].utf8.elementsEqual(part.utf8) else {return nil}
+                    parent.appendPathComponent(part)
+                    var st=stat()
+                    guard parent.path.withCString({lstat($0,&st)})==0 else {return nil}
+                    let kind=st.st_mode & mode_t(S_IFMT)
+                    guard kind==mode_t(S_IFDIR) || (i==parts.count-1 && kind==mode_t(S_IFREG)) else {return nil}
+                }
+                return parent.resolvingSymlinksInPath().path==parent.path ? parent:nil
+            }
+            for candidate in candidates {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard let snapshot=try lineageAbsenceSnapshot(rootID:map.rootID) else {continue}
+                try execute("DELETE FROM temp.rectified_cycle_probe;")
+                var count=0
+                do {
+                    guard let src=try exactSubtree(map.source,candidate.new),
+                          let dst=try exactSubtree(map.target,candidate.new) else {continue}
+                    count=try stageRectifiedSubtree(root:map.source,subtree:src,side:0,shouldContinue:shouldContinue)
+                    let remote=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue)
+                    guard count>0,count==remote,
+                          try exactSubtree(map.source,candidate.new) != nil,
+                          try exactSubtree(map.target,candidate.new) != nil,
+                          try DirectoryBinding.encoded(map.source)==source,
+                          try DirectoryBinding.encoded(map.target)==target else {continue}
+                } catch SeedVerificationError.cancelled {throw SeedVerificationError.cancelled}
+                catch {continue}
+                try execute("BEGIN IMMEDIATE TRANSACTION;")
+                var accepted=false
+                do {
+                    if shouldContinue(),try lineageAbsenceSnapshot(rootID:map.rootID)==snapshot,
+                       try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
+                       try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.old),
+                       try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.new),
+                       try streamedRectifiedSubtreeMatches(rootID:map.rootID,path:candidate.new,count:count,shouldContinue:shouldContinue) {
+                        accepted=try SelectiveNameExceptionStore.releaseReusedMove(connection,root:map.rootID,
+                            source:source,target:target,candidate:candidate,throughID:throughID,count:count,shouldContinue:shouldContinue)
+                    }
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    try execute("COMMIT;")
+                } catch {try? execute("ROLLBACK;");throw error}
+                if accepted {
+                    released.append((map.rootID,candidate.old))
+                    try? SyncActivityLog(path:databasePath).record(level:.info,rootID:map.rootID,
+                        action:"selective_reused_original_released",relativePath:candidate.old,
+                        message:"Nuovo percorso verificato: \(count) identità pubblicate. Nessuna cancellazione fisica.")
+                }
+            }
+        }
+        return released
+    }
+
     // Ephemeral evidence on the journal's own SQLite connection. The
     // TEMP database is never a durable authorization or a resume checkpoint.
     // Scan callbacks buffer at most 256 records; no main DB writer is held

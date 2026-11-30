@@ -345,15 +345,39 @@ public final class MountedFolderCopyWorker {
         onPlan?(try journal.plannedUploadCount(throughID: upper))
         let size = max(1, min(pageSize, 1000))
         nextAfterID = 0
+        var retriedReuse=false
+        var released:[(rootID:String,path:String)]=[]
         while shouldContinue() {
             let page = try journal.pendingUploads(
                 limit: size, afterID: nextAfterID, throughID: upper
             )
-            guard !page.isEmpty else { return summary }
-            let completedPage = try process(page, summary: &summary,
+            if page.isEmpty {
+                guard !retriedReuse,summary.deferred>0,summary.failed==0,operationAllowed() else {return summary}
+                retriedReuse=true
+                do {
+                    released=try journal.reconcileReusedOriginalsAfterCopy(mappings:Array(mappings.values),throughID:upper,
+                        shouldContinue:{shouldContinue() && self.operationAllowed()})
+                } catch SeedVerificationError.cancelled {summary.interrupted=true;return summary}
+                catch {
+                    try? log.record(level:.warning,rootID:"app",action:"selective_reused_original_deferred",
+                        message:SyncDiagnostic.describe(error))
+                    return summary
+                }
+                guard !released.isEmpty else {return summary}
+                nextAfterID=0
+                continue
+            }
+            let selected=retriedReuse ? page.filter { job in
+                released.contains { $0.rootID==job.rootID &&
+                    (job.relativePath.utf8.elementsEqual($0.path.utf8) ||
+                     Data(job.relativePath.utf8).starts(with:Data(($0.path+"/").utf8))) }
+            }:page
+            let completedPage = try process(selected, summary: &summary,
                                             shouldContinue: shouldContinue)
             onProgress(summary)
             guard completedPage else { return summary }
+            // Advance even if this page contained only unrelated deferred jobs.
+            if let last=page.last {nextAfterID=last.id}
         }
         summary.interrupted = true
         return summary

@@ -1601,6 +1601,117 @@ enum SelectiveNameExceptionStore {
         return rc==SQLITE_ROW
     }
 
+
+    /// A reused compatible original may be blocked by its own moved
+    /// identity even after every captured object was published elsewhere.
+    /// Discover only these exact conflicts, not arbitrary name exceptions.
+    /// No pending DELETE is acknowledged and no remote file is removed.
+    static func reusedMoveCandidates(_ db:OpaquePointer,root:String,source:String,target:String,throughID:Int64)throws->[InvalidMoveCandidate] {
+        guard try installed(db),try restorationInstalled(db),try !rootUncertain(db,root:root) else {return []}
+        let q=try prepare(db,"""
+            SELECT e.id,e.original_path,e.current_path FROM selective_name_exception e
+            JOIN file_inventory old ON old.root_id=e.root_id AND old.relative_path=e.original_path
+              AND old.lineage_observed_identity IS NOT NULL AND old.lineage_observed_identity<>e.identity
+            JOIN file_inventory live ON live.root_id=e.root_id AND live.relative_path=e.current_path
+              AND live.lineage_observed_identity=e.identity AND live.kind=e.kind
+            WHERE e.root_id=?1 AND e.source_binding=?2 AND e.target_binding=?3
+              AND e.state='moved' AND e.identity IS NOT NULL AND e.observed_sequence IS NOT NULL
+              AND e.observed_sequence<?4
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_exception other WHERE other.root_id=e.root_id AND other.id<>e.id AND other.identity=e.identity)
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.original_path)
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.current_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path AND g.path<>e.current_path)
+              AND EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.relative_path=e.original_path
+                AND c.id>e.observed_sequence AND c.id<=?4 AND c.completed=0 AND c.kind='upsert' AND c.origin='source_monitor')
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                AND (c.relative_path=e.current_path OR instr(c.relative_path,e.current_path||'/')=1 OR instr(e.current_path,c.relative_path||'/')=1))
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                AND (c.relative_path=e.original_path OR instr(c.relative_path,e.original_path||'/')=1 OR instr(e.original_path,c.relative_path||'/')=1)
+                AND (c.kind<>'upsert' OR c.origin<>'source_monitor' OR c.id<=e.observed_sequence OR c.id>?4))
+            ORDER BY e.id LIMIT 32;
+            """)
+        defer {sqlite3_finalize(q)}
+        try bind(root,1,q,db);try bind(source,2,q,db);try bind(target,3,q,db)
+        guard sqlite3_bind_int64(q,4,throughID)==SQLITE_OK else {throw fail(db)}
+        var out:[InvalidMoveCandidate]=[]
+        var rc=sqlite3_step(q)
+        while rc==SQLITE_ROW {
+            let old=try string(q,1),new=try string(q,2),a=fold(old),b=fold(new)
+            if WindowsPathSafety.validRelativePath(old),WindowsPathSafety.validRelativePath(new),
+               a != b,!a.hasPrefix(b+"/"),!b.hasPrefix(a+"/") {
+                out.append(.init(id:sqlite3_column_int64(q,0),old:old,new:new))
+            }
+            rc=sqlite3_step(q)
+        }
+        guard rc==SQLITE_DONE else {throw fail(db)}
+        return out
+    }
+
+    /// The caller has staged a complete exact, matching NEW subtree and
+    /// checked its inventory and monitor checkpoint in this transaction.
+    /// Require every captured original identity and a current fresh
+    /// completion-ledger entry at the corresponding new path. This narrow
+    /// version deliberately excludes edited membership and nested renames.
+    static func releaseReusedMove(_ db:OpaquePointer,root:String,source:String,target:String,
+                                  candidate:InvalidMoveCandidate,throughID:Int64,count:Int,
+                                  shouldContinue:()->Bool)throws->Bool {
+        guard sqlite3_get_autocommit(db)==0,shouldContinue(),
+              try reusedMoveCandidates(db,root:root,source:source,target:target,throughID:throughID)
+                .contains(where:{$0.id==candidate.id && exact($0.old,candidate.old) && exact($0.new,candidate.new)}) else {return false}
+        let overlap=try prepare(db,"""
+            SELECT 1 FROM selective_name_guard g WHERE g.root_id=?1 AND g.exception_id<>?2
+              AND (g.folded=?3 OR instr(g.folded,?3||'/')=1 OR instr(?3,g.folded||'/')=1
+                OR g.folded=?4 OR instr(g.folded,?4||'/')=1 OR instr(?4,g.folded||'/')=1) LIMIT 1;
+            """)
+        defer {sqlite3_finalize(overlap)}
+        try bind(root,1,overlap,db)
+        guard sqlite3_bind_int64(overlap,2,candidate.id)==SQLITE_OK else {throw fail(db)}
+        try bind(fold(candidate.old),3,overlap,db);try bind(fold(candidate.new),4,overlap,db)
+        let rc=sqlite3_step(overlap)
+        guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+        guard rc==SQLITE_DONE else {return false}
+        let q=try prepare(db,"""
+            SELECT d.relative_path,
+              d.identity IS NOT NULL AND p.identity=d.identity AND p.kind=d.kind
+              AND (SELECT COUNT(*) FROM file_inventory f WHERE f.root_id=e.root_id
+                    AND f.lineage_observed_identity=d.identity)=1
+              AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                WHERE c.root_id=e.root_id AND c.relative_path=p.path AND c.id>e.observed_sequence AND c.id<=?2
+                  AND c.kind='upsert' AND c.completed=1 AND c.origin='source_monitor'
+                  AND NOT EXISTS(SELECT 1 FROM change_queue newer WHERE newer.root_id=c.root_id
+                    AND newer.relative_path=c.relative_path AND newer.id>c.id))
+            FROM selective_name_detached d JOIN selective_name_exception e ON e.id=d.exception_id
+            LEFT JOIN temp.rectified_cycle_probe p ON p.side=0
+              AND p.path=e.current_path||substr(d.relative_path,length(e.original_path)+1)
+            WHERE d.exception_id=?1;
+            """)
+        defer {sqlite3_finalize(q)}
+        guard sqlite3_bind_int64(q,1,candidate.id)==SQLITE_OK,sqlite3_bind_int64(q,2,throughID)==SQLITE_OK else {throw fail(db)}
+        var rootSeen=false,matched=0
+        var step=sqlite3_step(q)
+        while step==SQLITE_ROW {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            let old=try string(q,0)
+            guard sqlite3_column_int(q,1)==1,
+                  exact(old,candidate.old) || Data(old.utf8).starts(with:Data((candidate.old+"/").utf8)) else {return false}
+            if exact(old,candidate.old) {rootSeen=true}
+            matched+=1
+            step=sqlite3_step(q)
+        }
+        guard step==SQLITE_DONE else {throw fail(db)}
+        guard rootSeen,matched==count,count>0,shouldContinue() else {return false}
+        // No queue rows are retired. The copy worker must still revalidate
+        // and publish the new object at the reused spelling normally.
+        for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+            let column=table=="selective_name_exception" ? "id":"exception_id"
+            let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
+            defer {sqlite3_finalize(remove)}
+            guard sqlite3_bind_int64(remove,1,candidate.id)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else {throw fail(db)}
+        }
+        return true
+    }
+
     static func invalidMoveCandidates(_ db:OpaquePointer,root:String,source:String,target:String,throughID:Int64)throws->[InvalidMoveCandidate] {
         guard try installed(db),try restorationInstalled(db),try !rootUncertain(db,root:root) else {return []}
         let q=try prepare(db,"""
