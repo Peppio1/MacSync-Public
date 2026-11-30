@@ -397,7 +397,8 @@ enum SelectiveNameExceptionStore {
         try bind(root,1,q,db);try bind(source,2,q,db)
         let rc=sqlite3_step(q)
         guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw fail(db) }
-        return rc==SQLITE_ROW && !(try rootUncertain(db,root:root))
+        guard rc==SQLITE_ROW else { return false }
+        return try !rootUncertain(db,root:root)
     }
 
     // Only the very first source-monitor upload of a new, unpublishable
