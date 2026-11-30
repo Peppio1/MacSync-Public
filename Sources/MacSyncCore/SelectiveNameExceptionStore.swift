@@ -1500,6 +1500,47 @@ enum SelectiveNameExceptionStore {
         try SourceNameLineageStore.identityBytes(identity)==bytes
     }
 
+    /// Sparse candidates only; no archive-wide filesystem enumeration.
+    struct InvalidMoveCandidate {
+        let id:Int64
+        let old:String
+        let new:String
+    }
+
+    static func invalidMoveCandidates(_ db:OpaquePointer,root:String,source:String,target:String,throughID:Int64)throws->[InvalidMoveCandidate] {
+        guard try installed(db),try restorationInstalled(db),try !rootUncertain(db,root:root) else {return []}
+        let q=try prepare(db,"""
+            SELECT e.id,e.original_path,e.current_path FROM selective_name_exception e
+            WHERE e.root_id=?1 AND e.source_binding=?2 AND e.target_binding=?3
+              AND e.state='moved' AND e.identity IS NOT NULL AND e.observed_sequence IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.kind='delete'
+                AND c.completed=0 AND c.id<=?4 AND (c.relative_path=e.original_path OR
+                    (c.relative_path>=e.original_path||'/' AND c.relative_path<e.original_path||'0')))
+            ORDER BY e.id;
+            """)
+        defer {sqlite3_finalize(q)}
+        try bind(root,1,q,db);try bind(source,2,q,db);try bind(target,3,q,db)
+        guard sqlite3_bind_int64(q,4,throughID)==SQLITE_OK else {throw fail(db)}
+        var result:[InvalidMoveCandidate]=[]
+        var rc=sqlite3_step(q)
+        while rc==SQLITE_ROW {
+            let old=try string(q,1),new=try string(q,2)
+            // This fast path is deliberately limited to a rectified leaf
+            // under the same compatible parent, not an arbitrary move.
+            let oldParts=old.split(separator:"/"),newParts=new.split(separator:"/")
+            if let leaf=oldParts.last,let fixed=newParts.last,
+               !WindowsPathSafety.validRelativePath(old),WindowsPathSafety.validRelativePath(new),
+               exact(oldParts.dropLast().joined(separator:"/"),newParts.dropLast().joined(separator:"/")),
+               NameRectification.proposedName(String(leaf)).map({exact($0,String(fixed))})==true {
+                result.append(.init(id:sqlite3_column_int64(q,0),old:old,new:new))
+            }
+            rc=sqlite3_step(q)
+        }
+        guard rc==SQLITE_DONE else {throw fail(db)}
+        return result
+    }
+
     /// Resolve only obsolete source-monitor DELETE jobs for an invalid
     /// original spelling after a complete, stable, exactly matching audit.
     /// This is queue retirement, NOT a filesystem deletion or an assertion
@@ -1507,7 +1548,8 @@ enum SelectiveNameExceptionStore {
     /// A visible legacy original, unrelated exception, uncertain publication,
     /// or newer event must leave the entire group untouched.
     static func retireAuditedInvalidMoves(_ db:OpaquePointer,root:String,source:String,target:String,
-        sourceRows:[TrackedItem],targetRows:[TrackedItem],shouldContinue:()->Bool)throws->Int {
+        sourceRows:[TrackedItem],targetRows:[TrackedItem],onlyExceptionID:Int64?=nil,
+        throughID:Int64=Int64.max,shouldContinue:()->Bool)throws->Int {
         guard try installed(db),try restorationInstalled(db),sqlite3_get_autocommit(db)==0,
               try !rootUncertain(db,root:root) else {return 0}
         let candidates=try prepare(db,"""
@@ -1526,8 +1568,9 @@ enum SelectiveNameExceptionStore {
         var rc=sqlite3_step(candidates)
         while rc==SQLITE_ROW {
             let old=try string(candidates,1),new=try string(candidates,2)
-            if !WindowsPathSafety.validRelativePath(old),WindowsPathSafety.validRelativePath(new) {
-                entries.append((sqlite3_column_int64(candidates,0),old,new,sqlite3_column_int64(candidates,3)))
+            let id=sqlite3_column_int64(candidates,0)
+            if (onlyExceptionID==nil || onlyExceptionID==id),!WindowsPathSafety.validRelativePath(old),WindowsPathSafety.validRelativePath(new) {
+                entries.append((id,old,new,sqlite3_column_int64(candidates,3)))
             }
             rc=sqlite3_step(candidates)
         }
@@ -1638,7 +1681,7 @@ enum SelectiveNameExceptionStore {
                 guard shouldContinue() else {throw SeedVerificationError.cancelled}
                 let job=sqlite3_column_int64(pending,0),path=try string(pending,1),key=Data(path.utf8)
                 let origin=try string(pending,2)
-                if job<=floor || origin != "source_monitor" ||
+                if job<=floor || job>throughID || origin != "source_monitor" ||
                     (3...7).contains(where:{sqlite3_column_int(pending,Int32($0)) != 0}) ||
                     !(key==oldKey || key.starts(with:oldKey+Data([47]))) {
                     safe=false

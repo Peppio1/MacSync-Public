@@ -1,4 +1,4 @@
-name: MacSync v0.19.6 first narrow audit reconciliation candidate
+name: MacSync v0.19.6 targeted cycle reconciliation candidate
 on:
   push:
     branches: [probe-v0196-real-name-reproduction]
@@ -23,7 +23,7 @@ jobs:
       - name: Require narrow change set relative to published v0.19.5
         run: |
           set -euo pipefail
-          expected="$(printf '%s\n' .github/workflows/v0196-name-reproduction.yml Tests/MacSyncCoreTests/RealNameReproductionTests.swift Sources/MacSyncCore/SelectiveNameExceptionStore.swift Sources/MacSyncCore/ChangeJournal.swift | sort)"
+          expected="$(printf '%s\n' .github/workflows/v0196-name-reproduction.yml Tests/MacSyncCoreTests/RealNameReproductionTests.swift Sources/MacSyncCore/SelectiveNameExceptionStore.swift Sources/MacSyncCore/ChangeJournal.swift Sources/MacSync/MountedCopyController.swift | sort)"
           test "$(git diff --name-only v0.19.5 HEAD | sort)" = "$expected"
       - name: Prepare pinned Rclone helper
         run: |
@@ -46,6 +46,12 @@ jobs:
         env:
           MACSYNC_V0192_REQUIRE_SMB: '1'
         run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/test.*SMB'
+      - name: Existing selective-name and mirror regression (local only)
+        if: matrix.destination == 'local'
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests|MirrorDeletionTests|ArchiveAuditAndHistoryTests'
+      - name: Compile application integration
+        if: matrix.destination == 'local'
+        run: swift build -Xswiftc -warnings-as-errors
       - name: Cleanup disposable share
         if: always() && matrix.destination == 'smb'
         run: bash scripts/ci/cleanup-local-samba.sh

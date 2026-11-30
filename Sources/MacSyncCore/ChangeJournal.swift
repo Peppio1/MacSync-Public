@@ -2359,6 +2359,151 @@ public final class ChangeJournal {
         }
     }
 
+    /// Non-destructive cycle-end reconciliation, independent of mirror
+    /// consent. Only inspect the rectified sibling and its own subtree.
+    /// No new full archive scan or SHA-256; Quick remains the fallback.
+    /// A large/unstable subtree or any ambiguous alias is left untouched.
+    @discardableResult
+    public func reconcileRectifiedNamesAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
+            shouldContinue:()->Bool={true},onProbe:((String,Int,Int)->Void)?=nil)throws->Int {
+        guard let connection,try SelectiveNameExceptionStore.installed(connection),
+              try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
+              try pendingUploads(limit:1).isEmpty,shouldContinue() else {return 0}
+        var total=0
+        for map in mappings {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            guard ["apfs","hfs","smbfs"].contains(map.targetVolume.fileSystem.lowercased()) else {continue}
+            // Most cycles have no exception at all: avoid filesystem calls.
+            guard try selectiveMovedExceptionsPending(rootID:map.rootID) else {continue}
+            try verifyDirectoryBindings([map])
+            let sourceBinding=try DirectoryBinding.encoded(map.source),targetBinding=try DirectoryBinding.encoded(map.target)
+            let candidates=try SelectiveNameExceptionStore.invalidMoveCandidates(connection,root:map.rootID,
+                source:sourceBinding,target:targetBinding,throughID:throughID)
+            if candidates.isEmpty {continue}
+            let nativeTarget=map.targetVolume.fileSystem.lowercased() != "smbfs"
+            // Resolve every ancestor by exact spelling; never follow an
+            // equivalent SMB alias or a symlink. Old name must not be visible.
+            func paths(_ root:URL,_ candidate:SelectiveNameExceptionStore.InvalidMoveCandidate,native:Bool)throws->URL? {
+                let oldParts=candidate.old.split(separator:"/").map(String.init)
+                let newParts=candidate.new.split(separator:"/").map(String.init)
+                guard let old=oldParts.last,let new=newParts.last else {return nil}
+                var parent=root
+                for part in newParts.dropLast() {
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    let aliases=try FileManager.default.contentsOfDirectory(atPath:parent.path).filter{
+                        WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(part)
+                    }
+                    guard aliases.count==1,aliases[0].utf8.elementsEqual(part.utf8) else {return nil}
+                    parent.appendPathComponent(part)
+                    var st=stat()
+                    guard parent.path.withCString({lstat($0,&st)})==0,
+                          st.st_mode & mode_t(S_IFMT)==mode_t(S_IFDIR) else {return nil}
+                }
+                let names=try FileManager.default.contentsOfDirectory(atPath:parent.path)
+                guard !names.contains(where:{$0.utf8.elementsEqual(old.utf8)}) else {return nil}
+                let aliases=names.filter {
+                    let folded=WindowsPathSafety.comparisonFold($0)
+                    return folded==WindowsPathSafety.comparisonFold(old) || folded==WindowsPathSafety.comparisonFold(new)
+                }
+                guard aliases.count==1,aliases[0].utf8.elementsEqual(new.utf8) else {return nil}
+                if native {
+                    var st=stat()
+                    let oldURL=parent.appendingPathComponent(old)
+                    guard oldURL.path.withCString({lstat($0,&st)}) != 0,errno==ENOENT else {return nil}
+                }
+                let corrected=parent.appendingPathComponent(new)
+                var st=stat()
+                guard corrected.path.withCString({lstat($0,&st)})==0,
+                      st.st_mode & mode_t(S_IFMT)==mode_t(S_IFREG) || st.st_mode & mode_t(S_IFMT)==mode_t(S_IFDIR),
+                      corrected.resolvingSymlinksInPath().path==corrected.path else {return nil}
+                return corrected
+            }
+            for candidate in candidates {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard let snapshot=try lineageAbsenceSnapshot(rootID:map.rootID) else {continue}
+                let tick=ProcessInfo.processInfo.systemUptime
+                var sourceCount=0,targetCount=0
+                let maxItems=5000
+                let sourceRows:[TrackedItem],targetRows:[TrackedItem]
+                do {
+                    guard let src=try paths(map.source,candidate,native:true),
+                          let dst=try paths(map.target,candidate,native:nativeTarget) else {continue}
+                    sourceRows=try LocalScanner.scan(root:map.source,subtree:src,excludeManaged:true,
+                        shouldContinue:{shouldContinue() && sourceCount<maxItems},onItem:{_ in sourceCount+=1},
+                        collectSourceLineageIdentity:true)
+                    targetRows=try LocalScanner.scan(root:map.target,subtree:dst,excludeManaged:true,preferPOSIXMetadata:true,
+                        shouldContinue:{shouldContinue() && targetCount<maxItems},onItem:{_ in targetCount+=1})
+                    guard sourceCount<maxItems,targetCount<maxItems,!sourceRows.isEmpty,!targetRows.isEmpty,
+                          try paths(map.source,candidate,native:true) != nil,
+                          try paths(map.target,candidate,native:nativeTarget) != nil,
+                          try DirectoryBinding.encoded(map.source)==sourceBinding,
+                          try DirectoryBinding.encoded(map.target)==targetBinding else {continue}
+                } catch SeedVerificationError.cancelled {
+                    if !shouldContinue() {throw SeedVerificationError.cancelled}
+                    continue // bounded probe; manual Quick remains available.
+                } catch {continue} // I/O uncertainty is not absence.
+                onProbe?(candidate.new,sourceRows.count,targetRows.count)
+                // No SMB I/O while SQLite owns the writer. Compare only the
+                // indexed live subtree; revalidate exact local identities and
+                // require the same monitor checkpoint/queue high-water mark.
+                try execute("BEGIN IMMEDIATE TRANSACTION;")
+                var count=0
+                do {
+                    if shouldContinue(),try lineageAbsenceSnapshot(rootID:map.rootID)==snapshot,
+                       try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
+                       try pendingUploads(limit:1).isEmpty,
+                       try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.old),
+                       try !NameRectification.pendingProtection(journal:self).protects(rootID:map.rootID,path:candidate.new),
+                       try inventoryMatchesRectifiedSubtree(rootID:map.rootID,path:candidate.new,rows:sourceRows,shouldContinue:shouldContinue) {
+                        count=try SelectiveNameExceptionStore.retireAuditedInvalidMoves(connection,root:map.rootID,
+                            source:sourceBinding,target:targetBinding,sourceRows:sourceRows,targetRows:targetRows,
+                            onlyExceptionID:candidate.id,throughID:throughID,shouldContinue:shouldContinue)
+                    }
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    try execute("COMMIT;")
+                } catch {try? execute("ROLLBACK;");throw error}
+                total+=count
+                if count>0 {
+                    try? SyncActivityLog(path:databasePath).record(level:.info,rootID:map.rootID,
+                        action:"selective_invalid_cycle_retired",relativePath:candidate.new,
+                        durationSeconds:ProcessInfo.processInfo.systemUptime-tick,
+                        message:"Operazioni obsolete chiuse: \(count); metadati sorgente=\(sourceCount), destinazione=\(targetCount). Nessuna cancellazione fisica.")
+                }
+            }
+        }
+        return total
+    }
+
+    private func inventoryMatchesRectifiedSubtree(rootID:String,path:String,rows:[TrackedItem],shouldContinue:()->Bool)throws->Bool {
+        var index:[Data:TrackedItem]=[:]
+        for row in rows {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            guard index.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return false}
+        }
+        let q=try prepare("""
+            SELECT relative_path,kind,file_size,modified_at,change_stamp,lineage_observed_identity
+            FROM file_inventory WHERE root_id=?1 AND (relative_path=?2 OR (relative_path>=?3 AND relative_path<?4));
+            """)
+        defer {sqlite3_finalize(q)}
+        try bind(rootID,at:1,in:q);try bind(path,at:2,in:q);try bind(path+"/",at:3,in:q);try bind(path+"0",at:4,in:q)
+        var rc=sqlite3_step(q),count=0
+        while rc==SQLITE_ROW {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            let key=Data(columnText(q,at:0).utf8)
+            guard let row=index[key],let identity=row.sourceLineageIdentity,
+                  row.kind==columnText(q,at:1),sqlite3_column_bytes(q,5)==33,
+                  let ptr=sqlite3_column_blob(q,5),
+                  try SourceNameLineageStore.identityBytes(identity)==Data(bytes:ptr,count:33) else {return false}
+            if row.kind=="file" {
+                guard row.size==sqlite3_column_int64(q,2),abs(row.modifiedAt-sqlite3_column_double(q,3))<0.002,
+                      let stamp=row.changeStamp,stamp==columnText(q,at:4) else {return false}
+            }
+            count+=1;rc=sqlite3_step(q)
+        }
+        guard rc==SQLITE_DONE else {throw databaseFailure()}
+        return count==rows.count
+    }
+
     func finishSelectiveAudit(mapping:MountedFolderMapping,sourceBinding:String,targetBinding:String,
                               sourceRows:[String:TrackedItem],targetRows:[String:TrackedItem],allMatching:Bool,
                               sourceMatching:Bool,hasMoved:Bool,

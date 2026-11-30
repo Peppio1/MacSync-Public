@@ -72,7 +72,7 @@ final class RealNameReproductionTests: XCTestCase {
         let result=try session.auditPreservingQueuedChanges(mode:mode,repair:true,queueMirrorExtras:true,reconcileOrdinaryJobs:true)
         print("NAME_REPRO_AUDIT mode=\(mode) findings=\(result.findings.count) queued=\(result.queuedRepairs) bytes=\(result.bytesRead)")
     }
-    private func folders(smb:Bool,preexisting:Bool,automatic:Bool,legacyVisible:Bool=false)throws {
+    private func folders(smb:Bool,preexisting:Bool,automatic:Bool,legacyVisible:Bool=false,targeted:Bool=false,skipMirror:Bool=false)throws {
         try withFixture(smb:smb) { source,target,raw,path,helper in
             let bad=["52989 AX571 - ","53705 AX571 - ","53782 AX571 - ","54918 KE690 - PROTEZIONE FOTOCAMERA MAGNETICA."]
             let good=try bad.map{try XCTUnwrap(NameRectification.proposedName($0))}
@@ -126,22 +126,45 @@ final class RealNameReproductionTests: XCTestCase {
             }
             _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
             try dumpState(path,journal,"after-rectification")
-            try audit(session,.intelligent)
-            try dumpState(path,journal,"after-intelligent-before-copy")
+            if !targeted {
+                try audit(session,.intelligent)
+                try dumpState(path,journal,"after-intelligent-before-copy")
+            }
             let copied=try worker.runCycle(enabled:true)
             XCTAssertEqual(copied.copied,17)
             XCTAssertEqual(copied.failed,0)
+            if targeted && legacyVisible {try put(bad[0]+"/legacy-preserve.jpg",under:raw)}
+            if targeted {
+                var probes:[String]=[],localItems=0,remoteItems=0
+                let retired=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:journal.queueSequence(),
+                    onProbe:{name,a,b in probes.append(name);localItems+=a;remoteItems+=b})
+                print("NAME_TARGETED retired=\(retired) probes=\(probes) local=\(localItems) remote=\(remoteItems)")
+                XCTAssertTrue(probes.allSatisfy{good.contains($0)})
+                XCTAssertLessThanOrEqual(localItems,17)
+                XCTAssertLessThanOrEqual(remoteItems,17)
+                if legacyVisible {
+                    XCTAssertFalse(try journal.pending().isEmpty)
+                    XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(bad[0]+"/legacy-preserve.jpg").path))
+                } else {
+                    XCTAssertEqual(retired,preexisting ? 17:13)
+                    XCTAssertTrue(try journal.pending().isEmpty,"REPRO: same-cycle targeted retirement, no post-copy archive audit")
+                }
+                if !legacyVisible {
+                    let again=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:journal.queueSequence(),onProbe:{_,_,_ in XCTFail("Unexpected repeat probe")})
+                    XCTAssertEqual(again,0)
+                }
+            }
             let candidates=try journal.pending(limit:1000).filter{$0.kind == .delete}
             let acknowledged=try journal.acknowledgeAbsentAuditDeletes(candidates,mappings:[map],shouldContinue:{true})
-            let deleted=try mirror.runCycle(pageSize:100,priorAbsenceCandidates:candidates)
+            let deleted=skipMirror ? MirrorDeletionSummary() : try mirror.runCycle(pageSize:100,priorAbsenceCandidates:candidates)
             print("NAME_REPRO_MIRROR acknowledged=\(acknowledged) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred)")
             XCTAssertEqual(deleted.removed,0)
             XCTAssertEqual(deleted.directories,0)
             try dumpState(path,journal,"after-copy-and-mirror")
-            if legacyVisible {
+            if legacyVisible && !targeted {
                 try put(bad[0]+"/legacy-preserve.jpg",under:raw)
             }
-            for mode in [ArchiveAuditMode.quick,.intelligent] {
+            for mode in (targeted ? [] : [ArchiveAuditMode.quick,.intelligent]) {
                 try audit(session,mode)
                 try dumpState(path,journal,"after-\(mode)")
             }
@@ -165,6 +188,12 @@ final class RealNameReproductionTests: XCTestCase {
             }
         }
     }
+    func testTargetedInitialAutomaticLocal()throws {try folders(smb:false,preexisting:true,automatic:true,targeted:true)}
+    func testTargetedInitialManualSMB()throws {try folders(smb:true,preexisting:true,automatic:false,targeted:true)}
+    func testTargetedNewLocal()throws {try folders(smb:false,preexisting:false,automatic:true,targeted:true)}
+    func testTargetedNewSMB()throws {try folders(smb:true,preexisting:false,automatic:true,targeted:true)}
+    func testTargetedMirrorOffLocal()throws {try folders(smb:false,preexisting:true,automatic:true,targeted:true,skipMirror:true)}
+    func testTargetedVisibleLegacyLocal()throws {try folders(smb:false,preexisting:true,automatic:true,legacyVisible:true,targeted:true)}
     func testVisibleLegacyOriginalLocal()throws {try folders(smb:false,preexisting:true,automatic:true,legacyVisible:true)}
     func testInitialFoldersAutomaticLocal()throws {try folders(smb:false,preexisting:true,automatic:true)}
     func testInitialFoldersManualLocal()throws {try folders(smb:false,preexisting:true,automatic:false)}
