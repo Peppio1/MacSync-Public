@@ -649,6 +649,8 @@ public final class LocalInventory {
             // afterwards as source_monitor and MUST remain authoritative.
             let jobOrigin: QueuedChangeOrigin = .sourceMonitor
             let affected = before
+            let cleanCheckpoint = selective && !pristine && eventID != nil ?
+                try SelectiveNameExceptionStore.hasCurrentCleanCertificate(layoutDB,root:rootID,source:binding) : false
             let seen = Dictionary(uniqueKeysWithValues: rows.map { ($0.relativePath, $0) })
             if selective {
                 try timing.measure("selective_observe") {
@@ -701,7 +703,7 @@ public final class LocalInventory {
                 let markSpeculative:Bool
                 if speculative {
                     let departing=identity.flatMap{duplicateDepartures.contains($0) ? nil : departingByIdentity[$0]}
-                    markSpeculative=try SelectiveNameExceptionStore.canMarkSpeculative(layoutDB,root:rootID,source:binding,row:row,departingPath:departing)
+                    markSpeculative=try SelectiveNameExceptionStore.canMarkSpeculative(layoutDB,root:rootID,source:binding,row:row,departingPath:departing,cleanCheckpoint:cleanCheckpoint)
                 } else { markSpeculative=false }
                 if changed || identityChanged {
                     try timing.measure("inventory_write"){

@@ -1,4 +1,4 @@
-name: MacSync v0.19.7 baseline deletion provenance reproduction
+name: MacSync v0.19.7 candidate deletion provenance verification
 on:
   push:
     branches: [probe-v0197-delete-provenance]
@@ -17,7 +17,7 @@ jobs:
         run: |
           bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
           echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
-      - name: Baseline native excursion and ordinary removals
+      - name: Candidate native excursion and ordinary removals
         run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*Local'
   smb:
     runs-on: macos-15
@@ -38,7 +38,7 @@ jobs:
         run: brew install samba
       - name: Mount genuine SMB filesystem
         run: bash scripts/ci/prepare-local-samba.sh
-      - name: Baseline SMB excursion and ordinary removals
+      - name: Candidate SMB excursion and ordinary removals
         run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*SMB|RealNameReproductionTests/testFileNamesSMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected'
       - name: Cleanup disposable share
         if: always()

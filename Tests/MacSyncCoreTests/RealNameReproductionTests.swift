@@ -21,6 +21,8 @@ final class RealNameReproductionTests: XCTestCase {
         for sql in ["SELECT id,root_id,original_path,current_path,state,observed_sequence FROM selective_name_exception ORDER BY id",
                     "SELECT exception_id,root_id,path FROM selective_name_guard ORDER BY exception_id,path",
                     "SELECT COUNT(*) FROM selective_invalid_upload",
+                    "SELECT exception_id,path FROM selective_retired_invalid ORDER BY exception_id,path",
+                    "SELECT root_id,path FROM selective_smb_quarantine ORDER BY root_id,path",
                     "SELECT root_id,relative_path,kind,reason FROM source_name_members WHERE reason<>'' ORDER BY relative_path"] {
             var st:OpaquePointer?
             if sqlite3_prepare_v2(db,sql,-1,&st,nil)==SQLITE_OK,let q=st {
