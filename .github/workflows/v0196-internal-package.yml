@@ -24,7 +24,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/prepare-v0196-internal-no-release
           git merge-base --is-ancestor 1cc45edae1464e7431696fda3f550a1a7166d796 "$GITHUB_SHA"
-          expected="$(printf '%s\n' Packaging/Info.plist Sources/MacSyncCore/SignedRollbackPackage.swift Sources/MacSyncCore/SignedRollbackTransaction.swift Tests/MacSyncCoreTests/SignedRollbackIntegrationTests.swift Tests/MacSyncCoreTests/SignedUpdatePolicyTests.swift Sources/MacSync/RollbackConfirmation.swift .github/workflows/v0196-internal-package.yml | sort)"
+          expected="$(printf '%s\n' Packaging/Info.plist Packaging/SparkleInstallLab.m Sources/MacSyncCore/SignedRollbackPackage.swift Sources/MacSyncCore/SignedRollbackTransaction.swift Tests/MacSyncCoreTests/SignedRollbackIntegrationTests.swift Tests/MacSyncCoreTests/SignedUpdatePolicyTests.swift Sources/MacSync/RollbackConfirmation.swift .github/workflows/v0196-internal-package.yml | sort)"
           test "$(git diff --name-only 1cc45edae1464e7431696fda3f550a1a7166d796 "$GITHUB_SHA" | sort)" = "$expected"
       - name: Tools
         run: |
