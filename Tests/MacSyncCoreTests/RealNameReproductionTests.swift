@@ -271,22 +271,26 @@ final class RealNameReproductionTests: XCTestCase {
     // audit after the initial baseline. No destructive changes to real data.
     private func ordinaryCycle(_ journal:ChangeJournal,_ map:MountedFolderMapping,
                                _ worker:MountedFolderCopyWorker,_ mirror:MirrorDeletionWorker,
-                               _ label:String)throws {
+                               _ label:String,additionalMappings:[MountedFolderMapping]=[],mirrorEnabled:Bool=true)throws {
+        let maps=[map]+additionalMappings
         let upper=try journal.queueSequence()
         let copied=try worker.runCycle(enabled:true,pageSize:100,throughID:upper)
         XCTAssertEqual(copied.failed,0)
         if !copied.interrupted,try journal.pendingUploads(limit:1).isEmpty {
-            let targeted=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:upper)
+            let targeted=try journal.reconcileRectifiedNamesAfterCopy(mappings:maps,throughID:upper)
             let page=try journal.pendingDeletePage(afterID:0,throughID:upper,
                 previousLength:Int64.max,previousID:0,limit:1000)
-            let eligible=page.filter {
-                WindowsPathSafety.validRelativePath($0.relativePath) ||
-                (WindowsPathSafety.validDeletionPath($0.relativePath) &&
-                ["apfs","hfs"].contains(map.targetVolume.fileSystem.lowercased()))
+            let eligible=page.filter { job in
+                WindowsPathSafety.validRelativePath(job.relativePath) ||
+                (WindowsPathSafety.validDeletionPath(job.relativePath) &&
+                maps.contains{ m in m.rootID==job.rootID && ["apfs","hfs"].contains(m.targetVolume.fileSystem.lowercased()) })
             }
-            let absent=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:[map],shouldContinue:{true})
-            try mirror.verifyBeforeSynchronization()
-            let deleted=try mirror.runCycle(pageSize:100,throughID:upper,priorAbsenceCandidates:eligible)
+            let absent=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:maps,shouldContinue:{true})
+            var deleted=MirrorDeletionSummary()
+            if mirrorEnabled {
+                try mirror.verifyBeforeSynchronization()
+                deleted=try mirror.runCycle(pageSize:100,throughID:upper,priorAbsenceCandidates:eligible)
+            }
             print("V0197_CYCLE \(label) targeted=\(targeted) absent=\(absent) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred) final_reconciled=\(deleted.reconciledAbsences)")
         }
         let pending=try journal.pending(limit:1000)
@@ -354,7 +358,7 @@ final class RealNameReproductionTests: XCTestCase {
     // Reproduce the full operational sequence after a database reset.
     // Initial invalid names are corrected and copied, then the same names
     // are reused under a real monitor. No second QUICK is allowed.
-    private func postInitialMonitorRenames(smb:Bool,invalidAgain:Bool)throws {
+    private func postInitialMonitorRenames(smb:Bool,invalidAgain:Bool,multiRoot:Bool=false,mirrorEnabled:Bool=true)throws {
         try withFixture(smb:smb) { source,target,raw,path,helper in
             let originals=["alpha ","beta.","keep-one","keep-two"]
             let corrected=["alpha","beta-","keep-one","keep-two"]
@@ -368,12 +372,27 @@ final class RealNameReproductionTests: XCTestCase {
             journal.experimentalSourceNameLineage=false
             _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
             let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
-            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
-            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:[map])
+            var additionalMappings:[MountedFolderMapping]=[]
+            var monitorRoots=[MonitorRoot(id:"photos",url:source)]
+            let otherSource=source.deletingLastPathComponent().appendingPathComponent("source2")
+            let otherTarget=target.deletingLastPathComponent().appendingPathComponent(target.lastPathComponent+"-other")
+            let otherRaw=raw.deletingLastPathComponent().appendingPathComponent(raw.lastPathComponent+"-other")
+            if multiRoot {
+                try fm.createDirectory(at:otherSource,withIntermediateDirectories:false)
+                try fm.createDirectory(at:otherTarget,withIntermediateDirectories:false)
+                try put("alpha/p-0.jpg",under:otherSource)
+                try put("alpha/p-0.jpg",under:otherTarget)
+                _=try inventory.reconcile(rootID:"other",root:otherSource,origin:.initialInventory)
+                additionalMappings.append(try MountedFolderMapping(rootID:"other",source:otherSource,target:otherTarget))
+                monitorRoots.append(MonitorRoot(id:"other",url:otherSource))
+            }
+            let maps=[map]+additionalMappings
+            try journal.verifyDirectoryBindings(maps,allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:maps)
             let ready=expectation(description:"Real FSEvents ready after reset")
             ready.assertForOverFulfill=false
             let monitor=LocalMonitorService { u in if u.monitoring {ready.fulfill()} }
-            monitor.start(roots:[MonitorRoot(id:"photos",url:source)],databasePath:path)
+            monitor.start(roots:monitorRoots,databasePath:path)
             defer {
                 monitor.stop()
                 let stopped=expectation(description:"Real monitor stopped")
@@ -409,14 +428,21 @@ final class RealNameReproductionTests: XCTestCase {
                 try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
             }
             try audit(session,.quick)
-            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0,stageEngine:.rcloneDirect(helper))
-            let consent=try MirrorAuthorization.capture(journal:journal,mappings:[map])
-            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:[map],
-                policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            let consent=try MirrorAuthorization.capture(journal:journal,mappings:maps)
+            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
+                policy:MirrorDeletionPolicy(enabled:mirrorEnabled,recoveryEnabled:false,retentionDays:nil),
                 authorization:consent,transferEngine:.rcloneDirect(helper))
-            try ordinaryCycle(journal,map,worker,mirror,"v0198-initial-valid")
+            func cycle(_ label:String)throws {
+                try ordinaryCycle(journal,map,worker,mirror,label,additionalMappings:additionalMappings,mirrorEnabled:mirrorEnabled)
+                if multiRoot {
+                    XCTAssertEqual(try Data(contentsOf:otherRaw.appendingPathComponent("alpha/p-0.jpg")),Data("alpha/p-0.jpg".utf8))
+                    XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception WHERE root_id='other'"),0)
+                }
+            }
+            try cycle("v0198-initial-valid")
             try rectify()
-            try ordinaryCycle(journal,map,worker,mirror,"v0198-initial-rectified")
+            try cycle("v0198-initial-rectified")
             try state("v0198-initial-rectified")
             XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"Initial phase must succeed before testing subsequent renames")
             for name in corrected {XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(name+"/p-0.jpg").path))}
@@ -425,7 +451,11 @@ final class RealNameReproductionTests: XCTestCase {
             // Separate user renames, as opposed to a single synthetic scan.
             for index in 0..<2 {
                 try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(newNames[index]))
-                try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+newNames[index]+"'",1)
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='"+newNames[index]+"'",1)
+            }
+            if multiRoot {
+                try put("independent/new.jpg",under:otherSource)
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='other' AND relative_path='independent/new.jpg'",1)
             }
             try state("v0198-after-monitor-renames")
             if invalidAgain {
@@ -433,8 +463,11 @@ final class RealNameReproductionTests: XCTestCase {
                 try rectify()
             }
             try state("v0198-before-cycle")
-            try ordinaryCycle(journal,map,worker,mirror,"v0198-first-followup")
+            try cycle("v0198-first-followup")
             try state("v0198-first-followup")
+            if multiRoot {
+                XCTAssertEqual(try Data(contentsOf:otherRaw.appendingPathComponent("independent/new.jpg")),Data("independent/new.jpg".utf8))
+            }
             XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No obsolete DELETE after first followup cycle, without QUICK")
             let expected=invalidAgain ? Array(corrected.prefix(2)):newNames
             for index in 0..<2 {
@@ -444,7 +477,7 @@ final class RealNameReproductionTests: XCTestCase {
                 if !invalidAgain {XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent(corrected[index]).path),"Old compatible path must be removed after new copy")}
             }
             for name in ["keep-one","keep-two"] {XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(name+"/p-0.jpg").path))}
-            try ordinaryCycle(journal,map,worker,mirror,"v0198-second-followup")
+            try cycle("v0198-second-followup")
             try state("v0198-second-followup")
             XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No repeated pending DELETE")
             XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0,"No active veto left after verified rename")
@@ -453,28 +486,62 @@ final class RealNameReproductionTests: XCTestCase {
                 // manually restored; then a normal move of both directories.
                 for index in 0..<2 {
                     try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(originals[index]))
-                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+originals[index]+"'",1)
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='"+originals[index]+"'",1)
                 }
                 try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",2)
                 for index in 0..<2 {
                     try fm.moveItem(at:source.appendingPathComponent(originals[index]),to:source.appendingPathComponent(corrected[index]))
-                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+corrected[index]+"'",1)
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='"+corrected[index]+"'",1)
                 }
                 try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
-                try ordinaryCycle(journal,map,worker,mirror,"v0198-repeat-manual")
+                try cycle("v0198-repeat-manual")
                 try state("v0198-repeat-manual")
                 XCTAssertTrue(try journal.pending(limit:1000).isEmpty)
                 XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0)
+                // Next, an invalid intermediate that rectifies to a
+                // DIFFERENT compatible name, without any audit.
+                for index in 0..<2 {
+                    let intermediate="alter-\(index)."
+                    try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(intermediate))
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='"+intermediate+"'",1)
+                }
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",2)
+                let more=try NameRectification.localMaintenanceRows(inventory.incompatibleNames(rootID:"photos",sourcePath:source.path),journal:journal)
+                XCTAssertEqual(Set(more.map(\.relativePath)),Set(["alter-0.","alter-1."]))
+                let fix=try monitor.rectifyQueuedNames(more,pendingOnly:false,shouldContinue:{true})
+                XCTAssertEqual(fix.sourceRenamed,2);XCTAssertEqual(fix.failed,0)
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
+                try cycle("v0198-different-compatible")
+                try state("v0198-different-compatible")
+                for index in 0..<2 {
+                    for k in 0..<(index==1 ? 4:3) {
+                        XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("alter-\(index)-/p-\(k).jpg")),Data((originals[index]+"/p-\(k).jpg").utf8))
+                    }
+                }
+                if !mirrorEnabled {
+                    // Incompatible-only jobs must not accumulate, but real
+                    // compatible removals stay queued and originals survive.
+                    let pending=try journal.pending(limit:1000)
+                    XCTAssertEqual(pending.count,9)
+                    XCTAssertTrue(pending.allSatisfy{$0.kind == .delete && WindowsPathSafety.validRelativePath($0.relativePath)})
+                    for name in corrected.prefix(2) {XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(name+"/p-0.jpg").path))}
+                    try cycle("v0198-mirror-off-idle")
+                    XCTAssertEqual(try journal.pending(limit:1000).count,9)
+                    return
+                }
+                XCTAssertTrue(try journal.pending(limit:1000).isEmpty)
+                XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0)
+                for name in corrected.prefix(2) {XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent(name).path))}
                 for index in 0..<2 {
                     let final="final-\(index)"
-                    try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(final))
-                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+final+"'",1)
+                    try fm.moveItem(at:source.appendingPathComponent("alter-\(index)-"),to:source.appendingPathComponent(final))
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='photos' AND relative_path='"+final+"'",1)
                 }
-                try ordinaryCycle(journal,map,worker,mirror,"v0198-compatible-after-repeat")
+                try cycle("v0198-compatible-after-repeat")
                 try state("v0198-compatible-after-repeat")
                 XCTAssertTrue(try journal.pending(limit:1000).isEmpty)
                 for index in 0..<2 {
-                    XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent(corrected[index]).path))
+                    XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent("alter-\(index)-").path))
                     for k in 0..<(index==1 ? 4:3) {
                         XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("final-\(index)/p-\(k).jpg")),Data((originals[index]+"/p-\(k).jpg").utf8))
                     }
@@ -488,6 +555,11 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198RepeatedIncompatibleRenameSMB()throws {try postInitialMonitorRenames(smb:true,invalidAgain:true)}
     func testV0198CompatibleRenameAfterInitialCorrectionLocal()throws {try postInitialMonitorRenames(smb:false,invalidAgain:false)}
     func testV0198CompatibleRenameAfterInitialCorrectionSMB()throws {try postInitialMonitorRenames(smb:true,invalidAgain:false)}
+    func testV0198RepeatedMultiRootLocal()throws {try postInitialMonitorRenames(smb:false,invalidAgain:true,multiRoot:true)}
+    func testV0198RepeatedMultiRootSMB()throws {try postInitialMonitorRenames(smb:true,invalidAgain:true,multiRoot:true)}
+    func testV0198RepeatedMirrorOffLocal()throws {try postInitialMonitorRenames(smb:false,invalidAgain:true,mirrorEnabled:false)}
+    func testV0198RepeatedMirrorOffSMB()throws {try postInitialMonitorRenames(smb:true,invalidAgain:true,mirrorEnabled:false)}
+
 
     func testV0197PublishedExcursionAutomaticLocal()throws {try publishedExcursion(smb:false,automatic:true)}
     func testV0197PublishedExcursionManualSMB()throws {try publishedExcursion(smb:true,automatic:false)}

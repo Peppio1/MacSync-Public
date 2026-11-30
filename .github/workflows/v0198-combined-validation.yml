@@ -1,0 +1,96 @@
+name: MacSync v0.19.8 combined repeated-rename safety and bounded performance
+on:
+  push:
+    branches: [probe-v0198-combined-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Repeated real-monitor sequences including two roots and mirror off
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198.*Local'
+      - name: Repeat actual FSEvents in five separate processes
+        if: always()
+        run: |
+          failed=0
+          for n in 1 2 3 4 5; do
+            echo "V0197_FSEVENTS_REPEAT=$n"
+            swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal || failed=1
+          done
+          exit "$failed"
+      - name: Focused native same-cycle and selective safety
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*Local|RealNameReproductionTests/testTargeted.*Local|MirrorDeletionTests|SelectiveNameExceptionTests|QueueCompletionLedgerTests|V0196FinalValidationTests/testTargetedMutationAndLegacySafetyLocal|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy|ChecklistCompletionTests/testCaseOnlyDataSafetyLocal'
+      - name: Interruption, mapping and rectification regressions
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'MountedCopyResilienceTests|IntegratedWorkflowValidationTests/testTwoMappingsOfflineChangesVerifiedRestoreReconnectAndDeepAudit|NameRectificationTests/testV019PreflightDistinguishesMissingOriginalAndCollision|NameRectificationTests/testV019ManyToOneCollisionLeavesBothOriginals|NameRectificationTests/testV0192LocalPlanCanResumeAfterCancellationWithoutTouchingDestination|LocalInventoryTests/testCancelledInventoryScanPreservesQueueAndCheckpoint'
+      - name: Diagnostics export and rollback safeguards
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'DiagnosticReportTests|ApplicationRollbackTests|SoftwareUpdateTests|SignedUpdatePolicyTests'
+  smb-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Repeated real-monitor SMB sequences including two roots and mirror off
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198.*SMB'
+      - name: Latest candidate SMB and legacy protections
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*SMB|RealNameReproductionTests/testTargeted.*SMB|RealNameReproductionTests/testFileNamesSMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected|SelectiveNameExceptionSMBTests|SMBV0192DeletionValidationTests|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries|ChecklistCompletionTests/testCaseOnlyDataSafetySMB'
+      - name: Actual same-share dismount and remount
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
+  benchmark:
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Published baseline and identical candidate test source
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/macsync-baseline" v0.19.7
+          cp Tests/MacSyncCoreTests/V0196FinalValidationTests.swift "$RUNNER_TEMP/macsync-baseline/Tests/MacSyncCoreTests/"
+          echo "V0198_BENCH_VERSION=0.19.6"
+          MACSYNC_V0198_BENCH_BASELINE=1 swift test --package-path "$RUNNER_TEMP/macsync-baseline" -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testV0198BenchmarkRepeated1000Local
+      - name: Candidate same-runner benchmark
+        if: always()
+        run: |
+          echo "V0198_BENCH_VERSION=0.19.8-candidate"
+          swift test -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testV0198BenchmarkRepeated1000Local

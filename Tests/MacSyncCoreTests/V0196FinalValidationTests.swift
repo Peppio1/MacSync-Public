@@ -130,6 +130,69 @@ final class V0196FinalValidationTests:XCTestCase {
         }
     }
 
+
+    // Benchmark the exact failing repeated-spelling scenario with one
+    // initial audit only. Same native engine, fixture and test source on
+    // 0.19.7 and candidate; baseline may retain its known obsolete deletes.
+    func testV0198BenchmarkRepeated1000Local()throws {
+        try fixture { source,target,_,path in
+            let baseline=ProcessInfo.processInfo.environment["MACSYNC_V0198_BENCH_BASELINE"]=="1"
+            for group in 0..<100 {
+                let folder=group<20 ? "phone-\(group) ":"phone-\(group)"
+                for k in 0..<9 {
+                    let rel=folder+"/p-\(k).jpg"
+                    try put(rel,under:source)
+                    if group>=20 {try put(rel,under:target)}
+                }
+            }
+            let (i,j,map,_)=try setup(source,target,path)
+            let w=try worker(j,map,path)
+            for phase in 0..<2 {
+                let start=ProcessInfo.processInfo.systemUptime
+                if phase==1 {
+                    for group in 0..<20 {
+                        try fm.moveItem(at:source.appendingPathComponent("phone-\(group)"),to:source.appendingPathComponent("phone-\(group) "))
+                    }
+                    _=try i.reconcile(rootID:"photos",root:source,eventID:2)
+                }
+                let names=try rows(i,source,j)
+                XCTAssertEqual(names.count,20)
+                let rect=try NameRectification.executeLocal(items:names,roots:["photos":source.path],journal:j,log:SyncActivityLog(path:path))
+                XCTAssertEqual(rect.sourceRenamed,20);XCTAssertEqual(rect.failed,0)
+                _=try i.reconcile(rootID:"photos",root:source,eventID:phase==0 ? 1:3)
+                let rectSeconds=ProcessInfo.processInfo.systemUptime-start
+                let copyStart=ProcessInfo.processInfo.systemUptime
+                let copied=try w.runCycle(enabled:true)
+                let copySeconds=ProcessInfo.processInfo.systemUptime-copyStart
+                XCTAssertEqual(copied.failed,0)
+                XCTAssertTrue(try j.pendingUploads(limit:1).isEmpty)
+                let before=try pendingDeletes(path)
+                var visited=0
+                let checkStart=ProcessInfo.processInfo.systemUptime
+                let retired=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),onProbe:{_,_,n in visited+=n})
+                let checkSeconds=ProcessInfo.processInfo.systemUptime-checkStart
+                let pending=try pendingDeletes(path)
+                let active=try scalar(path,"SELECT COUNT(*) FROM selective_name_exception")
+                let idleStart=ProcessInfo.processInfo.systemUptime
+                var idleVisited=0
+                _=try j.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:j.queueSequence(),onProbe:{_,_,n in idleVisited+=n})
+                let idle=ProcessInfo.processInfo.systemUptime-idleStart
+                if phase==0 || !baseline {
+                    XCTAssertEqual(pending,0)
+                    XCTAssertEqual(active,0)
+                    XCTAssertEqual(idleVisited,0)
+                }
+                XCTAssertLessThanOrEqual(visited,200)
+                for group in 0..<100 {
+                    for k in 0..<9 {
+                        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("phone-\(group)/p-\(k).jpg")),Data([37,42]))
+                    }
+                }
+                print("V0198_BENCH phase=\(phase==0 ? "initial":"repeated") total=1000 affected=200 rect=\(rectSeconds) copy=\(copySeconds) reconcile=\(checkSeconds) idle=\(idle) before=\(before) retired=\(retired) pending=\(pending) active=\(active) target_rows=\(visited) idle_rows=\(idleVisited)")
+            }
+        }
+    }
+
     func testBenchmark1000Local()throws {
         try fixture { source,target,_,path in
             // Exactly 1,000 objects, 200 affected, 800 unchanged. Match
