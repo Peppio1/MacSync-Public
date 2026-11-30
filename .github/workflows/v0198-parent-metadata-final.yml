@@ -1,0 +1,23 @@
+name: MacSync v0.19.8 final inventory identity verification
+on:
+  push:
+    branches: [probe-v0198-parent-metadata-final]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Inventory metadata and genuine directory changes
+        run: swift test -Xswiftc -warnings-as-errors --filter LocalInventoryTests

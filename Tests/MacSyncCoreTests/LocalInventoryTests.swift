@@ -220,11 +220,20 @@ final class LocalInventoryTests: XCTestCase {
         journal.experimentalSourceNameLineage=false
         _=try inventory.reconcile(rootID:"source",root:root,origin:.initialInventory)
         let original=try journal.enqueue(rootID:"source",relativePath:"photos",kind:.upsert,origin:.archiveAudit)
+        func folderIdentity()throws->SourceNameLineage.Identity {
+            let item=try XCTUnwrap(LocalScanner.scan(root:root,collectSourceLineageIdentity:true).first{$0.relativePath=="photos"})
+            return try XCTUnwrap(item.sourceLineageIdentity)
+        }
+        let originalIdentity=try folderIdentity()
+        // APFS can lower birth time when mtime is set before creation.
+        // Set dates AFTER birth and assert identity equality explicitly.
+        let future=Date().addingTimeInterval(60)
         let new=folder.appendingPathComponent("new.jpg")
         try fm.moveItem(at:old,to:new)
         // Explicitly change the parent mtime so this cannot accidentally
         // pass because APFS grouped the timestamps.
-        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_123)],ofItemAtPath:folder.path)
+        try fm.setAttributes([.modificationDate:future],ofItemAtPath:folder.path)
+        XCTAssertEqual(try folderIdentity(),originalIdentity)
         let result=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:1)
         XCTAssertEqual(result.queuedUpserts,1)
         XCTAssertEqual(result.queuedDeletes,1)
@@ -233,7 +242,8 @@ final class LocalInventoryTests: XCTestCase {
         XCTAssertTrue(pending.contains{$0.relativePath=="photos/new.jpg" && $0.kind == .upsert})
         XCTAssertTrue(pending.contains{$0.relativePath=="photos/old.jpg" && $0.kind == .delete})
         try journal.markCompleted(id:original)
-        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_456)],ofItemAtPath:folder.path)
+        try fm.setAttributes([.modificationDate:future.addingTimeInterval(60)],ofItemAtPath:folder.path)
+        XCTAssertEqual(try folderIdentity(),originalIdentity)
         let changed=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:2)
         XCTAssertEqual(changed.queuedUpserts,0)
         XCTAssertFalse(try journal.pending().contains{$0.relativePath=="photos"})
@@ -245,6 +255,15 @@ final class LocalInventoryTests: XCTestCase {
         try Data([4,5,6,7]).write(to:new)
         _=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:4)
         XCTAssertTrue(try journal.pending().contains{$0.relativePath=="photos/new.jpg" && $0.kind == .upsert})
+        // A replaced directory at the same path must not be classified
+        // as a mere metadata update. Keep old inode alive outside root.
+        try fm.moveItem(at:folder,to:base.appendingPathComponent("retained-old-photos"))
+        try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+        try fm.setAttributes([.modificationDate:future.addingTimeInterval(120)],ofItemAtPath:folder.path)
+        XCTAssertNotEqual(try folderIdentity(),originalIdentity)
+        _=try inventory.reconcile(rootID:"source",root:root,eventID:5)
+        XCTAssertTrue(try journal.pending().contains{$0.relativePath=="photos" && $0.kind == .upsert})
+        XCTAssertTrue(try journal.pending().contains{$0.relativePath=="photos/new.jpg" && $0.kind == .delete})
     }
 
     func testV0193FourFileRenameDoesNotDuplicatePendingPaths() throws {
