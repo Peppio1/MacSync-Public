@@ -267,7 +267,7 @@ final class RealNameReproductionTests: XCTestCase {
             let absent=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:[map],shouldContinue:{true})
             try mirror.verifyBeforeSynchronization()
             let deleted=try mirror.runCycle(pageSize:100,throughID:upper,priorAbsenceCandidates:eligible)
-            print("V0197_CYCLE \(label) targeted=\(targeted) absent=\(absent) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred)")
+            print("V0197_CYCLE \(label) targeted=\(targeted) absent=\(absent) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred) final_reconciled=\(deleted.reconciledAbsences)")
         }
         let pending=try journal.pending(limit:1000)
         print("V0197_PENDING \(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count)")
@@ -317,6 +317,7 @@ final class RealNameReproductionTests: XCTestCase {
             }
             _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
             try ordinaryCycle(journal,map,worker,mirror,"rectified")
+            XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No obsolete deletes after first rectified cycle")
             try ordinaryCycle(journal,map,worker,mirror,"next-cycle")
             for k in 0..<3 {
                 XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("restore/p-\(k).jpg")),Data("restore/p-\(k).jpg".utf8))
@@ -365,6 +366,8 @@ final class RealNameReproductionTests: XCTestCase {
             _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
             try dumpState(path,journal,"v0197-before-cycle")
             try ordinaryCycle(journal,map,worker,mirror,"ordinary-removal")
+            try dumpState(path,journal,"v0197-after-first-cycle")
+            XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"All safe residual deletes must close in the first cycle without QUICK")
             try ordinaryCycle(journal,map,worker,mirror,"ordinary-removal-next")
             for name in ["remove","file.jpg","move","not-copied","never-published ","never-published.jpg "] {
                 XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(name.utf8)})

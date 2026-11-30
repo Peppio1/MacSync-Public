@@ -671,9 +671,10 @@ public final class MirrorDeletionWorker {
             try process(page, result: &result, availableRoots: &availableRoots)
             if result.blocked { break }
         }
-        // A later successful deletion can remove the alias that prevented
-        // a literal-absence check earlier in the cycle. No physical mutation
-        // is performed here. Reuse the audit's live, transactional proof.
+        // Mirror processing may release a guard or remove an ancestor that
+        // made the preflight inconclusive. Recheck only deferred compatible
+        // jobs and affected native literal jobs. No physical mutation here:
+        // reuse the audit's live, transactional proof, never SMB literal absence.
         if !result.blocked,!cancellation.isCancelled,operationAllowed() {
             let tick=ProcessInfo.processInfo.systemUptime
             do {

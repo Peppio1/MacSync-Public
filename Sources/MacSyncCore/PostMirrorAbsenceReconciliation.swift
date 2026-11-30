@@ -2,25 +2,32 @@ import Foundation
 
 /// Per-cycle hints only. A matching folded prefix is NOT absence evidence.
 /// The shared journal verifier must prove both literal absences afresh.
-/// Restrict to native target volumes: SMB can conceal an incompatible name.
-/// Root-scoped hints never connect two independent source/target pairs.
+/// Compatible deferred paths may be rechecked once after mirror processing.
+/// Incompatible literal names remain eligible only on native target volumes:
+/// SMB can conceal them. Root-scoped hints never cross independent pairs.
 final class PostMirrorAbsenceReconciliation {
-    private let nativeMappings:[String:MountedFolderMapping]
+    private let mappings:[String:MountedFolderMapping]
     private var candidates:[Int64:QueuedChange]=[:]
     private var deferredIDs=Set<Int64>()
     private var removed:[String:Set<String>]=[:]
 
     init(mappings:[MountedFolderMapping],prior:[QueuedChange]) {
-        nativeMappings=Dictionary(uniqueKeysWithValues:mappings.filter {
-            ["apfs","hfs"].contains($0.targetVolume.fileSystem.lowercased())
+        self.mappings=Dictionary(uniqueKeysWithValues:mappings.filter {
+            ["apfs","hfs","smbfs"].contains($0.targetVolume.fileSystem.lowercased())
         }.map { ($0.rootID,$0) })
         for job in prior { consider(job,deferred:false) }
     }
 
     private func consider(_ job:QueuedChange,deferred:Bool) {
-        guard nativeMappings[job.rootID] != nil,job.kind == .delete,
-              !WindowsPathSafety.validRelativePath(job.relativePath),
+        guard let map=mappings[job.rootID],job.kind == .delete,
               WindowsPathSafety.validDeletionPath(job.relativePath) else { return }
+        if WindowsPathSafety.validRelativePath(job.relativePath) {
+            // The preflight already checked prior compatible candidates.
+            // Revisit only actual deferred jobs once after mirror processing.
+            guard deferred else { return }
+        } else {
+            guard ["apfs","hfs"].contains(map.targetVolume.fileSystem.lowercased()) else { return }
+        }
         candidates[job.id]=job
         if deferred { deferredIDs.insert(job.id) }
     }
@@ -30,7 +37,7 @@ final class PostMirrorAbsenceReconciliation {
     }
 
     func observe(_ kind:SyncEventKind,job:QueuedChange) {
-        guard nativeMappings[job.rootID] != nil,job.kind == .delete else { return }
+        guard mappings[job.rootID] != nil,job.kind == .delete else { return }
         switch kind {
         case .deferred: consider(job,deferred:true)
         case .deleted,.recovered,.directoryRemoved:
@@ -56,10 +63,16 @@ final class PostMirrorAbsenceReconciliation {
     func reconcile(journal:ChangeJournal,throughID:Int64,
                    onAcknowledged:(QueuedChange,Bool)->Void,
                    shouldContinue:()->Bool) throws {
-        let eligible=candidates.values.filter { $0.id<=throughID && wasAffected($0) }
+        let eligible=candidates.values.filter { job in
+            guard job.id<=throughID else { return false }
+            if WindowsPathSafety.validRelativePath(job.relativePath) {
+                return deferredIDs.contains(job.id)
+            }
+            return wasAffected(job)
+        }
         let groups=Dictionary(grouping:eligible,by: { $0.rootID })
         for rootID in groups.keys.sorted() {
-            guard let map=nativeMappings[rootID],let jobs=groups[rootID] else { continue }
+            guard let map=mappings[rootID],let jobs=groups[rootID] else { continue }
             let sorted=jobs.sorted { a,b in
                 if a.relativePath.utf8.count == b.relativePath.utf8.count { return a.id<b.id }
                 return a.relativePath.utf8.count<b.relativePath.utf8.count
