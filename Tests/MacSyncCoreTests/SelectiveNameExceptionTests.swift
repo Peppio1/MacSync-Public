@@ -384,6 +384,60 @@ final class SelectiveNameExceptionTests:XCTestCase {
         }
     }
 
+
+    func testV0198UnpublishableFileEditKeepsExactJobAndRetiresOnlyThatJob()throws {
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let bad=source.appendingPathComponent("fresh?.jpg"),fixed=source.appendingPathComponent("fresh-.jpg")
+            Thread.sleep(forTimeInterval:0.03)
+            try Data([1]).write(to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:1)
+            let first=try XCTUnwrap(try journal.pending().first{$0.relativePath=="fresh?.jpg"})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(first.id)"),1)
+            // In-place write: same inode and birth time, not atomic replacement.
+            let before=try XCTUnwrap(LocalScanner.scan(root:source,subtree:bad,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            let handle=try FileHandle(forWritingTo:bad)
+            try handle.write(contentsOf:Data([4,5,6]))
+            try handle.close()
+            let after=try XCTUnwrap(LocalScanner.scan(root:source,subtree:bad,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            XCTAssertEqual(before,after)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:2)
+            XCTAssertEqual(try journal.pending().filter{$0.relativePath=="fresh?.jpg"}.map(\.id),[first.id])
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(first.id)"),1)
+            try fm.moveItem(at:bad,to:fixed)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:3)
+            XCTAssertFalse(try journal.pending().contains{$0.relativePath=="fresh?.jpg"})
+            XCTAssertTrue(try journal.pending().contains{$0.relativePath=="fresh-.jpg" && $0.kind == .upsert})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_smb_quarantine WHERE path='fresh?.jpg'"),1)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:SyncActivityLog(path:path),mappings:[map],minimumStableAge:0)
+            XCTAssertEqual(try worker.runCycle(enabled:true).failed,0)
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("fresh-.jpg")),Data([4,5,6]))
+        }
+    }
+
+    func testV0198ReplacementOfUnpublishableFileDoesNotInheritProof()throws {
+        try lab { source,_,path,inventory,journal in
+            let fm=FileManager.default
+            let bad=source.appendingPathComponent("fresh?.jpg")
+            Thread.sleep(forTimeInterval:0.03)
+            try Data([1]).write(to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:1)
+            let first=try XCTUnwrap(try journal.pending().first{$0.relativePath=="fresh?.jpg"})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(first.id)"),1)
+            let before=try XCTUnwrap(LocalScanner.scan(root:source,subtree:bad,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            // Keep the old inode alive outside the watched root.
+            try fm.moveItem(at:bad,to:source.deletingLastPathComponent().appendingPathComponent("retained-old-inode"))
+            try Data([2,3,4]).write(to:bad)
+            let after=try XCTUnwrap(LocalScanner.scan(root:source,subtree:bad,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            XCTAssertNotEqual(before,after)
+            _=try inventory.reconcile(rootID:"photos",root:source,subtree:bad,eventID:2)
+            let replacement=try XCTUnwrap(try journal.pending().first{$0.relativePath=="fresh?.jpg"})
+            XCTAssertNotEqual(replacement.id,first.id)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id IN (\(first.id),\(replacement.id))"),0)
+        }
+    }
+
     func testActualDeletionNeedsCompleteCurrentScanAndNoMovedDescendants()throws {
         try lab { source,target,path,inventory,journal in
             let fm=FileManager.default

@@ -469,10 +469,10 @@ enum SelectiveNameExceptionStore {
     /// Retire the exact speculative UPSERT, not an existing DELETE. A
     /// possible legacy target object remains protected and independently
     /// discoverable by archive maintenance. Never infer remote absence.
-    static func retireSpeculative(_ db:OpaquePointer,root:String,source:String,old:TrackedItem)throws->Bool {
+    private static func speculativeJob(_ db:OpaquePointer,root:String,source:String,old:TrackedItem)throws->Int64? {
         guard sqlite3_get_autocommit(db)==0 else { throw SourceNameLineageStore.Failure.transactionRequired }
         guard !WindowsPathSafety.validRelativePath(old.relativePath),
-              let identity=old.storedLineageIdentity else { return false }
+              let identity=old.storedLineageIdentity else { return nil }
         let q=try prepare(db,"""
             SELECT c.id FROM selective_invalid_upload x
             JOIN directory_bindings t ON t.root_id=x.root_id AND t.role='target' AND t.stamp=x.target_binding
@@ -494,12 +494,30 @@ enum SelectiveNameExceptionStore {
         defer { sqlite3_finalize(q) }
         try bind(root,1,q,db);try bind(source,2,q,db);try bind(old.relativePath,3,q,db);try bind(identity,4,q,db)
         let rc=sqlite3_step(q)
-        if rc==SQLITE_DONE { return false }
+        if rc==SQLITE_DONE { return nil }
         guard rc==SQLITE_ROW else { throw fail(db) }
         let job=sqlite3_column_int64(q,0)
         let next=sqlite3_step(q)
-        if next==SQLITE_ROW { return false }
+        if next==SQLITE_ROW { return nil }
         guard next==SQLITE_DONE else { throw fail(db) }
+        return job
+    }
+
+    /// Keep the exact, still unpublishable pending job if only its file
+    /// contents/metadata changed. The inventory is updated normally; no
+    /// publication, deletion, or new receipt is inferred from this check.
+    /// A different identity, spelling, or uncertain job uses normal queueing.
+    static func retainsUnpublishableJob(_ db:OpaquePointer,root:String,source:String,
+                                       old:TrackedItem,row:TrackedItem)throws->Bool {
+        guard old.kind=="file",row.kind=="file",exact(old.relativePath,row.relativePath),
+              let identity=row.sourceLineageIdentity,
+              try SourceNameLineageStore.identityBytes(identity)==old.storedLineageIdentity else {return false}
+        return try speculativeJob(db,root:root,source:source,old:old) != nil
+    }
+
+    static func retireSpeculative(_ db:OpaquePointer,root:String,source:String,old:TrackedItem)throws->Bool {
+        guard let job=try speculativeJob(db,root:root,source:source,old:old),
+              let identity=old.storedLineageIdentity else {return false}
         // Remember only the root spelling of an exception whose exact
         // speculative job was retired. This is local-only provenance,
         // never evidence that a legacy server-side object does not exist.

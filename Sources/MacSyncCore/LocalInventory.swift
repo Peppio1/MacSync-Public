@@ -729,6 +729,12 @@ public final class LocalInventory {
                 if changed && !pristine && !sameDirectoryMetadataOnly &&
                     (old == nil || old?.changeStamp != nil || old?.kind != row.kind ||
                      old?.size != row.size || old?.modifiedAt != row.modifiedAt) {
+                    // Exact speculative jobs cannot publish invalid names.
+                    // Preserve their proven ID across same-identity edits
+                    // instead of destroying provenance during coalescing.
+                    // The updated inventory above still records every edit.
+                    if selective,let old,try SelectiveNameExceptionStore.retainsUnpublishableJob(
+                        layoutDB,root:rootID,source:binding,old:old,row:row) {continue}
                     let restoredID = selective && old == nil ?
                         try SelectiveNameExceptionStore.restoreCandidate(layoutDB,root:rootID,source:binding,row:row) : nil
                     let job=try enqueue(rootID:rootID,relativePath:row.relativePath,kind:.upsert,origin:jobOrigin)

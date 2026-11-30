@@ -886,6 +886,29 @@ final class RealNameReproductionTests: XCTestCase {
                 let active=try scalarForReproduction(database,"SELECT COUNT(*) FROM selective_name_exception")
                 print("V0198_CHECK scenario=\(scenario) phase=\(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count) guards=\(active)")
                 for job in pending {print("V0198_CHECK_JOB scenario=\(scenario) phase=\(label) root=\(job.rootID) kind=\(job.kind) path=\(job.relativePath.debugDescription)")}
+                if [3,4,8,14,26].contains(scenario) {
+                    var handle:OpaquePointer?
+                    guard sqlite3_open_v2(database,&handle,SQLITE_OPEN_READONLY,nil)==SQLITE_OK,let db=handle else {throw JournalError.database("Diagnostic open failed")}
+                    defer {sqlite3_close(db)}
+                    for sql in [
+                        "SELECT id,root_id,kind,state,original_path,current_path,hex(identity),observed_sequence FROM selective_name_exception ORDER BY id",
+                        "SELECT exception_id,path FROM selective_name_guard ORDER BY exception_id,path",
+                        "SELECT exception_id,relative_path,kind,hex(identity) FROM selective_name_detached ORDER BY exception_id,relative_path",
+                        "SELECT exception_id,path,hex(identity) FROM selective_retired_invalid ORDER BY exception_id,path",
+                        "SELECT job_id,root_id,path,hex(identity) FROM selective_invalid_upload ORDER BY job_id",
+                        "SELECT root_id,path FROM selective_smb_quarantine ORDER BY root_id,path",
+                        "SELECT root_id,relative_path,kind,hex(lineage_observed_identity) FROM file_inventory WHERE relative_path LIKE 'Cartella1%' OR relative_path LIKE 'Cartella5%' OR relative_path LIKE 'NuovoNome%' ORDER BY root_id,relative_path",
+                        "SELECT q.id,q.root_id,q.relative_path,q.kind,q.completed,q.origin,EXISTS(SELECT 1 FROM queue_completion_ledger l WHERE l.job_id=q.id) FROM change_queue q WHERE q.relative_path LIKE 'Cartella1%' OR q.relative_path LIKE 'Cartella5%' OR q.relative_path LIKE 'NuovoNome%' ORDER BY q.id"
+                    ] {
+                        var st:OpaquePointer?
+                        guard sqlite3_prepare_v2(db,sql,-1,&st,nil)==SQLITE_OK,let q=st else {throw JournalError.database("Diagnostic query failed")}
+                        defer {sqlite3_finalize(q)}
+                        while sqlite3_step(q)==SQLITE_ROW {
+                            let row=(0..<sqlite3_column_count(q)).map{c in sqlite3_column_text(q,c).map{String(cString:$0)} ?? "NULL"}
+                            print("V0198_PROOF scenario=\(scenario) phase=\(label) row=\(row)")
+                        }
+                    }
+                }
             }
             func cycle(_ label:String)throws {
                 try ordinaryCycle(j,maps[0],worker(),mirror(),"\(scenario)-"+label,additionalMappings:[maps[1]])

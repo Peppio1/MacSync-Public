@@ -1,0 +1,60 @@
+name: MacSync v0.19.8 exact invalid-edit proof and focused complex scenarios
+on:
+  push:
+    branches: [probe-v0198-invalid-edit-proof]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Exact invalid job evidence and safety
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testV0198.*|SelectiveNameExceptionTests/testProvenNewInvalidJobsRetireWithoutInventingDeletes|SelectiveNameExceptionTests/testRestorationComparisonPreservesChangedRemovedAndAddedFiles|SelectiveNameExceptionTests/testNewInvalidAndRollbackRetainEvidenceWithoutAssumingRemoteAbsence'
+      - name: Remaining complex paths with proof traces
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(03|04|08|14|26)Local'
+      - name: Previously solved two-source checks
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198UserCombinedLocal|RealNameReproductionTests/testV0198RepeatedIncompatibleRenameLocal|RealNameReproductionTests/testV0198RepeatedMirrorOffLocal'
+  smb-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Remaining complex SMB paths with proof traces
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(03|04|08|14|26)SMB'
+      - name: Previously solved SMB checks
+        if: always()
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198UserCombinedSMB|RealNameReproductionTests/testV0198RepeatedIncompatibleRenameSMB|RealNameReproductionTests/testV0198RepeatedMirrorOffSMB'
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
