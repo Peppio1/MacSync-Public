@@ -87,7 +87,7 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/macsync-baseline" v0.19.7
           cp Tests/MacSyncCoreTests/V0196FinalValidationTests.swift "$RUNNER_TEMP/macsync-baseline/Tests/MacSyncCoreTests/"
-          echo "V0198_BENCH_VERSION=0.19.6"
+          echo "V0198_BENCH_VERSION=0.19.7"
           MACSYNC_V0198_BENCH_BASELINE=1 swift test --package-path "$RUNNER_TEMP/macsync-baseline" -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testV0198BenchmarkRepeated1000Local
       - name: Candidate same-runner benchmark
         if: always()

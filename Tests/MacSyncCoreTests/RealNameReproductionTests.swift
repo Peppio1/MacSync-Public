@@ -270,8 +270,8 @@ final class RealNameReproductionTests: XCTestCase {
     // Exercise the same ordering as the app controller, without an archive
     // audit after the initial baseline. No destructive changes to real data.
     private func ordinaryCycle(_ journal:ChangeJournal,_ map:MountedFolderMapping,
-                               _ worker:MountedFolderCopyWorker,_ mirror:MirrorDeletionWorker,
-                               _ label:String,additionalMappings:[MountedFolderMapping]=[],mirrorEnabled:Bool=true)throws {
+                               _ worker:MountedFolderCopyWorker,_ mirror:MirrorDeletionWorker?,
+                               _ label:String,additionalMappings:[MountedFolderMapping]=[])throws {
         let maps=[map]+additionalMappings
         let upper=try journal.queueSequence()
         let copied=try worker.runCycle(enabled:true,pageSize:100,throughID:upper)
@@ -287,7 +287,7 @@ final class RealNameReproductionTests: XCTestCase {
             }
             let absent=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:maps,shouldContinue:{true})
             var deleted=MirrorDeletionSummary()
-            if mirrorEnabled {
+            if let mirror {
                 try mirror.verifyBeforeSynchronization()
                 deleted=try mirror.runCycle(pageSize:100,throughID:upper,priorAbsenceCandidates:eligible)
             }
@@ -429,12 +429,20 @@ final class RealNameReproductionTests: XCTestCase {
             }
             try audit(session,.quick)
             let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
-            let consent=try MirrorAuthorization.capture(journal:journal,mappings:maps)
-            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
-                policy:MirrorDeletionPolicy(enabled:mirrorEnabled,recoveryEnabled:false,retentionDays:nil),
-                authorization:consent,transferEngine:.rcloneDirect(helper))
+            // Match the controller: a disabled mirror has no worker and
+            // captures no deletion authorization. Read-only reconciliation
+            // and copies are still exercised in exactly the same order.
+            let mirror:MirrorDeletionWorker?
+            if mirrorEnabled {
+                let consent=try MirrorAuthorization.capture(journal:journal,mappings:maps)
+                mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
+                    policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                    authorization:consent,transferEngine:.rcloneDirect(helper))
+            } else {
+                mirror=nil
+            }
             func cycle(_ label:String)throws {
-                try ordinaryCycle(journal,map,worker,mirror,label,additionalMappings:additionalMappings,mirrorEnabled:mirrorEnabled)
+                try ordinaryCycle(journal,map,worker,mirror,label,additionalMappings:additionalMappings)
                 if multiRoot {
                     XCTAssertEqual(try Data(contentsOf:otherRaw.appendingPathComponent("alpha/p-0.jpg")),Data("alpha/p-0.jpg".utf8))
                     XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception WHERE root_id='other'"),0)
