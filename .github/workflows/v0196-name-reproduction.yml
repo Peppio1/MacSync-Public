@@ -1,4 +1,4 @@
-name: Reproduce v0.19.5 real incompatible-name cases (no production changes)
+name: MacSync v0.19.6 first narrow audit reconciliation candidate
 on:
   push:
     branches: [probe-v0196-real-name-reproduction]
@@ -20,10 +20,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Require only test changes relative to published v0.19.5
+      - name: Require narrow change set relative to published v0.19.5
         run: |
           set -euo pipefail
-          expected="$(printf '%s\n' .github/workflows/v0196-name-reproduction.yml Tests/MacSyncCoreTests/RealNameReproductionTests.swift | sort)"
+          expected="$(printf '%s\n' .github/workflows/v0196-name-reproduction.yml Tests/MacSyncCoreTests/RealNameReproductionTests.swift Sources/MacSyncCore/SelectiveNameExceptionStore.swift Sources/MacSyncCore/ChangeJournal.swift | sort)"
           test "$(git diff --name-only v0.19.5 HEAD | sort)" = "$expected"
       - name: Prepare pinned Rclone helper
         run: |

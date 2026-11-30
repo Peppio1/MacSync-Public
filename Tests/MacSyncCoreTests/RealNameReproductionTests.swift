@@ -72,7 +72,7 @@ final class RealNameReproductionTests: XCTestCase {
         let result=try session.auditPreservingQueuedChanges(mode:mode,repair:true,queueMirrorExtras:true,reconcileOrdinaryJobs:true)
         print("NAME_REPRO_AUDIT mode=\(mode) findings=\(result.findings.count) queued=\(result.queuedRepairs) bytes=\(result.bytesRead)")
     }
-    private func folders(smb:Bool,preexisting:Bool,automatic:Bool)throws {
+    private func folders(smb:Bool,preexisting:Bool,automatic:Bool,legacyVisible:Bool=false)throws {
         try withFixture(smb:smb) { source,target,raw,path,helper in
             let bad=["52989 AX571 - ","53705 AX571 - ","53782 AX571 - ","54918 KE690 - PROTEZIONE FOTOCAMERA MAGNETICA."]
             let good=try bad.map{try XCTUnwrap(NameRectification.proposedName($0))}
@@ -138,6 +138,9 @@ final class RealNameReproductionTests: XCTestCase {
             XCTAssertEqual(deleted.removed,0)
             XCTAssertEqual(deleted.directories,0)
             try dumpState(path,journal,"after-copy-and-mirror")
+            if legacyVisible {
+                try put(bad[0]+"/legacy-preserve.jpg",under:raw)
+            }
             for mode in [ArchiveAuditMode.quick,.intelligent] {
                 try audit(session,mode)
                 try dumpState(path,journal,"after-\(mode)")
@@ -149,10 +152,20 @@ final class RealNameReproductionTests: XCTestCase {
                 let dest=good[i]+String(f.dropFirst(bad[i].count))
                 XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent(dest)),Data(f.utf8))
             }
-            for n in bad {XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(n.utf8)})}
-            XCTAssertTrue(try reopened.pending(limit:1000).isEmpty,"REPRO: obsolete deletions after rectifying never-published paths")
+            if legacyVisible {
+                XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent(bad[0]+"/legacy-preserve.jpg")),Data((bad[0]+"/legacy-preserve.jpg").utf8))
+                XCTAssertFalse(try reopened.pending(limit:1000).isEmpty,"Visible legacy original must remain protected")
+                let again=try mirror.runCycle(pageSize:100)
+                XCTAssertEqual(again.removed,0)
+                XCTAssertEqual(again.directories,0)
+                XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(bad[0]+"/legacy-preserve.jpg").path))
+            } else {
+                for n in bad {XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(n.utf8)})}
+                XCTAssertTrue(try reopened.pending(limit:1000).isEmpty,"REPRO: obsolete deletions after rectifying never-published paths")
+            }
         }
     }
+    func testVisibleLegacyOriginalLocal()throws {try folders(smb:false,preexisting:true,automatic:true,legacyVisible:true)}
     func testInitialFoldersAutomaticLocal()throws {try folders(smb:false,preexisting:true,automatic:true)}
     func testInitialFoldersManualLocal()throws {try folders(smb:false,preexisting:true,automatic:false)}
     func testNewFoldersAutomaticLocal()throws {try folders(smb:false,preexisting:false,automatic:true)}

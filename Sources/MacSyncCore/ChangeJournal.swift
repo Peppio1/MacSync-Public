@@ -2399,6 +2399,11 @@ public final class ChangeJournal {
                     source:sourceBinding,target:targetBinding,sourceRows:Array(sourceRows.values),targetRows:Array(targetRows.values),
                     nativeTarget:fs != "smbfs",shouldContinue:shouldContinue)
             }
+            var obsoleteInvalidDeletes=0
+            if allMatching,hasMoved,["apfs","hfs","smbfs"].contains(fs) {
+                obsoleteInvalidDeletes=try SelectiveNameExceptionStore.retireAuditedInvalidMoves(connection,root:mapping.rootID,
+                    source:sourceBinding,target:targetBinding,sourceRows:Array(sourceRows.values),targetRows:Array(targetRows.values),shouldContinue:shouldContinue)
+            }
             // A clean-root certificate and the returned-name resolver
             // still require the whole root to have no pending jobs.
             let pending=try prepare("SELECT 1 FROM change_queue WHERE root_id=? AND completed=0 LIMIT 1;")
@@ -2421,6 +2426,11 @@ public final class ChangeJournal {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             try timing.measure("commit"){try execute("COMMIT;")}
             committed=true
+            if obsoleteInvalidDeletes>0 {
+                try? SyncActivityLog(path:databasePath).record(level:.info,rootID:mapping.rootID,
+                    action:"selective_invalid_queue_retired",
+                    message:"Operazioni obsolete chiuse: \(obsoleteInvalidDeletes). Nessuna cancellazione fisica; vecchi nomi incompatibili protetti.")
+            }
         } catch { try? execute("ROLLBACK;");throw error }
     }
 
