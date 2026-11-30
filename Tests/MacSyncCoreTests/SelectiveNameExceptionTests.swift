@@ -478,12 +478,13 @@ final class SelectiveNameExceptionTests:XCTestCase {
             let bad=source.appendingPathComponent("phone.")
             try fm.moveItem(at:source.appendingPathComponent("phone"),to:bad)
             _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
-            // Simulate unavailable parent provenance, not deletion of a
-            // guard. A fresh nested rename must not borrow a missing marker.
+            // Simulate unavailable provenance for every ancestor and the
+            // departing leaf. Retain the guards, and do not accidentally
+            // leave an independently proven child as a positive route.
             var handle:OpaquePointer?
             guard sqlite3_open_v2(path,&handle,SQLITE_OPEN_READWRITE,nil)==SQLITE_OK,let db=handle else {throw JournalError.database("Test open failed")}
             defer {sqlite3_close(db)}
-            XCTAssertEqual(sqlite3_exec(db,"DELETE FROM selective_invalid_upload WHERE path='phone.';",nil,nil,nil),SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(db,"DELETE FROM selective_invalid_upload WHERE path IN ('phone.','phone./sub','phone./sub/photo-0.jpg');",nil,nil,nil),SQLITE_OK)
             try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0.jpg"),to:bad.appendingPathComponent("sub/photo-0?.jpg"))
             _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
             XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE path='phone./sub/photo-0?.jpg'"),0)

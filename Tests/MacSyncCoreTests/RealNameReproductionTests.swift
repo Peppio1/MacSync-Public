@@ -1003,11 +1003,27 @@ final class RealNameReproductionTests: XCTestCase {
                 try observe(0);try cycle("invalid-edits")
                 XCTAssertEqual(try tree(raws[0]),old)
                 try rectify([0],expect:1)
-            case 4:
+            case 4,35:
+                let old=try tree(raws[0]).filter{$0.key=="Cartella1/" || $0.key.hasPrefix("Cartella1/")}
                 try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:sources[0].appendingPathComponent("Cartella1."))
                 try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1./a.jpg"),to:sources[0].appendingPathComponent("Cartella1./a.jpg "))
                 try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1./b.jpg"),to:sources[0].appendingPathComponent("Cartella1./b?.jpg"))
                 try observe(0);try rectify([0],expect:3)
+                if scenario==35 {
+                    // Verify the exact newly rectified leaf is required.
+                    // Even with a completion ledger, removing its target
+                    // before mirror must keep the original subtree intact.
+                    let copy=try worker()
+                    let result=try copy.runCycle(enabled:true)
+                    XCTAssertEqual(result.failed,0)
+                    XCTAssertTrue(try j.pendingUploads(limit:1).isEmpty)
+                    let missing=raws[0].appendingPathComponent("Cartella1-/b-.jpg")
+                    try fm.removeItem(at:missing)
+                    try cycle("nested-leaf-missing")
+                    XCTAssertEqual(try tree(raws[0]).filter{$0.key=="Cartella1/" || $0.key.hasPrefix("Cartella1/")},old)
+                    XCTAssertTrue(try j.pending().contains{$0.relativePath=="Cartella1/b.jpg" && $0.kind == .delete})
+                    return
+                }
             case 5:
                 for n in 1...10 {
                     try move(0,"Cartella1","Cartella1 ")
@@ -1154,6 +1170,8 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist02SMB()throws {try extendedChecklist(2,smb:true)}
     func testV0198Checklist03Local()throws {try extendedChecklist(3,smb:false)}
     func testV0198Checklist03SMB()throws {try extendedChecklist(3,smb:true)}
+    func testV0198Checklist35Local()throws {try extendedChecklist(35,smb:false)}
+    func testV0198Checklist35SMB()throws {try extendedChecklist(35,smb:true)}
     func testV0198Checklist04Local()throws {try extendedChecklist(4,smb:false)}
     func testV0198Checklist04SMB()throws {try extendedChecklist(4,smb:true)}
     func testV0198Checklist05Local()throws {try extendedChecklist(5,smb:false)}
@@ -1317,6 +1335,11 @@ final class RealNameReproductionTests: XCTestCase {
             try cycle("baseline");try verifyExact("baseline")
             let retained=try disk(raws[0])
             let independent=try disk(raws[1])
+            guard retained == (try disk(sources[0])),independent == (try disk(sources[1])),
+                  try j.pending(limit:1000).isEmpty else {
+                XCTFail("Photo workflow baseline not established; later safety assertions would be invalid")
+                return
+            }
             // Change JPG in place and PSD by replacement, like a save/export.
             // Retain a DNG unchanged, and add an exported JPEG.
             edited=original

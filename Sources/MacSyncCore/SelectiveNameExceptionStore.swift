@@ -474,6 +474,15 @@ enum SelectiveNameExceptionStore {
             nestedProof=try incomingInvalidDirectoryProof(db,root:root,source:source,
                 path:row.relativePath,identity:bytes)
         }
+        // A uniquely departing, independently proven invalid child may
+        // change its literal spelling again even when its new parent is
+        // compatible. This is still only local never-published job proof.
+        if !nestedProof,let departingPath,!WindowsPathSafety.validRelativePath(departingPath),
+           try !rootUncertain(db,root:root) {
+            var previous=TrackedItem(relativePath:departingPath,kind:row.kind,size:0,modifiedAt:0)
+            previous.storedLineageIdentity=bytes
+            nestedProof=try speculativeJob(db,root:root,source:source,old:previous) != nil
+        }
         if !nestedProof,row.relativePath.contains("/"),try !rootUncertain(db,root:root) {
             let parents=try prepare(db,"""
                 SELECT f.relative_path,f.kind,f.lineage_observed_identity
@@ -484,13 +493,16 @@ enum SelectiveNameExceptionStore {
                 WHERE x.root_id=?1 AND x.source_binding=?2 AND instr(?3,x.path||'/')=1
                   AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h JOIN selective_name_exception e ON e.id=h.exception_id
                     WHERE e.root_id=x.root_id AND (e.original_path=x.path OR e.current_path=x.path))
-                ORDER BY length(x.path) DESC LIMIT 1;
+                ORDER BY length(x.path) DESC;
                 """)
             defer {sqlite3_finalize(parents)}
             try bind(root,1,parents,db);try bind(source,2,parents,db);try bind(row.relativePath,3,parents,db)
-            let rc=sqlite3_step(parents)
-            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
-            if rc==SQLITE_ROW,sqlite3_column_bytes(parents,2)==33,let pointer=sqlite3_column_blob(parents,2) {
+            // The nearest directory can be a proven child but have no
+            // detached scope of its own. Search other exact ancestors too.
+            var rc=sqlite3_step(parents)
+            while rc==SQLITE_ROW && !nestedProof {
+                defer {rc=sqlite3_step(parents)}
+                guard sqlite3_column_bytes(parents,2)==33,let pointer=sqlite3_column_blob(parents,2) else {continue}
                 let parent=try string(parents,0)
                 var item=TrackedItem(relativePath:parent,kind:"directory",size:0,modifiedAt:0)
                 item.storedLineageIdentity=Data(bytes:pointer,count:33)
@@ -528,6 +540,7 @@ enum SelectiveNameExceptionStore {
                     }
                 }
             }
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
         }
         let q=try prepare(db,"""
             SELECT 1 FROM watched_roots w
@@ -1508,11 +1521,16 @@ enum SelectiveNameExceptionStore {
         }
         guard !entries.isEmpty else { return }
         var live:[Data:TrackedItem]=[:],foldCounts:[String:Int]=[:],identities:[Data:Int]=[:],inodeCounts:[Data:Int]=[:]
+        var liveByIdentity:[Data:TrackedItem]=[:]
         for row in sourceRows {
             guard shouldContinue() else { throw SeedVerificationError.cancelled }
             guard live.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else { return }
             foldCounts[fold(row.relativePath),default:0]+=1
-            if let identity=row.sourceLineageIdentity { identities[try SourceNameLineageStore.identityBytes(identity),default:0]+=1 }
+            if let identity=row.sourceLineageIdentity {
+                let key=try SourceNameLineageStore.identityBytes(identity)
+                identities[key,default:0]+=1
+                liveByIdentity[key]=row
+            }
             if let fingerprint=row.verificationFingerprint {
                 var prefix=Data(capacity:16)
                 for value in [fingerprint.device,fingerprint.inode] {
@@ -1570,13 +1588,30 @@ enum SelectiveNameExceptionStore {
             sqlite3_reset(captured);sqlite3_clear_bindings(captured)
             guard sqlite3_bind_int64(captured,1,id)==SQLITE_OK else { throw fail(db) }
             var count=0,rootSeen=false,step=sqlite3_step(captured)
+            var matchedPaths=Set<Data>()
             while step==SQLITE_ROW {
                 guard shouldContinue() else { throw SeedVerificationError.cancelled }
                 let old=try string(captured,0),kind=try string(captured,1),key=Data(old.utf8)
                 if key==oldKey { rootSeen=true }
+                // A nested leaf may have been rectified while the containing
+                // directory moved. Resolve only by full unique identity and
+                // only within the exact expected new parent. Never match
+                // by basename, size, inode prefix or a different directory.
+                var candidatePath=String(data:newKey+Data(key.dropFirst(oldKey.count)),encoding:.utf8)
+                if !birthChanged,kind=="file",key != oldKey,key.starts(with:oldKey+Data([47])),
+                   sqlite3_column_bytes(captured,2)==33,let p=sqlite3_column_blob(captured,2),
+                   let expected=candidatePath,live[Data(expected.utf8)]==nil {
+                    let capturedID=Data(bytes:p,count:33)
+                    if identities[capturedID]==1,let item=liveByIdentity[capturedID],item.kind=="file",
+                       Data(item.relativePath.utf8).starts(with:newKey+Data([47])),
+                       exact((item.relativePath as NSString).deletingLastPathComponent,
+                             (expected as NSString).deletingLastPathComponent) {
+                        candidatePath=item.relativePath
+                    }
+                }
                 if (key==oldKey || key.starts(with:oldKey+Data([47]))),
                    sqlite3_column_bytes(captured,2)==33,let pointer=sqlite3_column_blob(captured,2),
-                   let nextPath=String(data:newKey+Data(key.dropFirst(oldKey.count)),encoding:.utf8),
+                   let nextPath=candidatePath,matchedPaths.insert(Data(nextPath.utf8)).inserted,
                    WindowsPathSafety.validRelativePath(old),WindowsPathSafety.validRelativePath(nextPath),
                    let next=live[Data(nextPath.utf8)],let dst=remote[Data(nextPath.utf8)],
                    let identity=next.sourceLineageIdentity,next.kind==kind,dst.kind==kind,
