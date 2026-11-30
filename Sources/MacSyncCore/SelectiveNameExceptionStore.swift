@@ -1214,11 +1214,13 @@ enum SelectiveNameExceptionStore {
                 guard found==SQLITE_ROW || found==SQLITE_DONE else {throw fail(db)}
                 guard found==SQLITE_ROW,try string(current,0)==row.kind,
                       sqlite3_column_bytes(current,4)==16,let p=sqlite3_column_blob(current,4),
-                      Data(bytes:p,count:16)==identityPrefix,
-                      row.kind=="directory" || (row.kind=="file" && sqlite3_column_int64(current,1)==row.size &&
-                      abs(sqlite3_column_double(current,2)-row.modifiedAt)<0.002 &&
-                      row.changeStamp != nil && sqlite3_column_type(current,3) != SQLITE_NULL &&
-                      (try string(current,3))==row.changeStamp) else {safe=false;break}
+                      Data(bytes:p,count:16)==identityPrefix else {safe=false;break}
+                if row.kind != "directory" {
+                    guard row.kind=="file",sqlite3_column_int64(current,1)==row.size,
+                          abs(sqlite3_column_double(current,2)-row.modifiedAt)<0.002,
+                          row.changeStamp != nil,sqlite3_column_type(current,3) != SQLITE_NULL,
+                          try string(current,3)==row.changeStamp else {safe=false;break}
+                }
             }
             sqlite3_reset(current)
             guard safe else {continue}
@@ -1229,8 +1231,9 @@ enum SelectiveNameExceptionStore {
             while step==SQLITE_ROW {
                 guard shouldContinue() else {throw SeedVerificationError.cancelled}
                 let job=sqlite3_column_int64(pending,0),old=try string(pending,1),p=Data(old.utf8)
-                if job<=floor || job>throughID || (try string(pending,2)) != "delete" ||
-                   (try string(pending,3)) != "source_monitor" || p==key || !captured.contains(p) ||
+                let kind=try string(pending,2),origin=try string(pending,3)
+                if job<=floor || job>throughID || kind != "delete" ||
+                   origin != "source_monitor" || p==key || !captured.contains(p) ||
                    exactRows[p] != nil || foldCounts[fold(old)] != nil ||
                    sqlite3_column_int(pending,4) != 0 || sqlite3_column_int(pending,5) != 0 {safe=false}
                 count+=1
