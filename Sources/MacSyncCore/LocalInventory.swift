@@ -711,9 +711,22 @@ public final class LocalInventory {
                                   integrated:integrated,identity:identity)
                     }
                 }
+                // A directory upload creates or verifies its existence; it
+                // never publishes directory size or mtime. A child rename
+                // may emit a later parent event, but that event must not
+                // replace the parent's already queued job with a new ID.
+                // Keep all fresh metadata in inventory, and require the
+                // exact same known identity and spelling before suppressing
+                // this metadata-only queue change. New/replaced/renamed
+                // directories, unknown identities and file edits retain
+                // the ordinary queue policy.
+                let sameDirectoryMetadataOnly = selective && row.kind == "directory" &&
+                    old?.kind == "directory" && identity != nil &&
+                    identity == old?.storedLineageIdentity &&
+                    old?.relativePath.utf8.elementsEqual(row.relativePath.utf8) == true
                 // An identity-only change is not a new queue decision; the
                 // existing comparison semantics and detach trigger remain.
-                if changed && !pristine &&
+                if changed && !pristine && !sameDirectoryMetadataOnly &&
                     (old == nil || old?.changeStamp != nil || old?.kind != row.kind ||
                      old?.size != row.size || old?.modifiedAt != row.modifiedAt) {
                     let restoredID = selective && old == nil ?

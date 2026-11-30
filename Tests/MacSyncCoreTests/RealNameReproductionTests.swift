@@ -699,6 +699,9 @@ final class RealNameReproductionTests: XCTestCase {
             try audit(session,.quick)
             try snapshot("after-quick")
             let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            worker.onEvent = { event in
+                print("V0198_USER_COPY scenario=\(scenario) root=\(event.rootID) id=\(event.jobID) kind=\(event.kind) path=\(event.relativePath.debugDescription) detail=\(event.detail)")
+            }
             let consent=try MirrorAuthorization.capture(journal:journal,mappings:maps)
             let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
                 policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),

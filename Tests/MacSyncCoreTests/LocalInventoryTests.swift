@@ -203,6 +203,50 @@ final class LocalInventoryTests: XCTestCase {
         XCTAssertEqual(try ChangeJournal(path: db.path).pending(), before)
     }
 
+
+    func testV0198SameDirectoryMetadataDoesNotReplacePendingJob() throws {
+        let (base,root,db)=try temporaryFixture()
+        let fm=FileManager.default
+        defer {try? fm.removeItem(at:base)}
+        let folder=root.appendingPathComponent("photos")
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        let old=folder.appendingPathComponent("old.jpg")
+        try Data([1,2,3]).write(to:old)
+        let inventory=try LocalInventory(path:db.path)
+        inventory.experimentalSourceNameLineage=false
+        inventory.experimentalLineageQueueProtection=false
+        inventory.experimentalSelectiveNameExceptions=true
+        let journal=try ChangeJournal(path:db.path)
+        journal.experimentalSourceNameLineage=false
+        _=try inventory.reconcile(rootID:"source",root:root,origin:.initialInventory)
+        let original=try journal.enqueue(rootID:"source",relativePath:"photos",kind:.upsert,origin:.archiveAudit)
+        let new=folder.appendingPathComponent("new.jpg")
+        try fm.moveItem(at:old,to:new)
+        // Explicitly change the parent mtime so this cannot accidentally
+        // pass because APFS grouped the timestamps.
+        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_123)],ofItemAtPath:folder.path)
+        let result=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:1)
+        XCTAssertEqual(result.queuedUpserts,1)
+        XCTAssertEqual(result.queuedDeletes,1)
+        let pending=try journal.pending()
+        XCTAssertEqual(pending.filter{$0.relativePath=="photos"}.map(\.id),[original])
+        XCTAssertTrue(pending.contains{$0.relativePath=="photos/new.jpg" && $0.kind == .upsert})
+        XCTAssertTrue(pending.contains{$0.relativePath=="photos/old.jpg" && $0.kind == .delete})
+        try journal.markCompleted(id:original)
+        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_456)],ofItemAtPath:folder.path)
+        let changed=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:2)
+        XCTAssertEqual(changed.queuedUpserts,0)
+        XCTAssertFalse(try journal.pending().contains{$0.relativePath=="photos"})
+        // A genuine new empty folder must still be queued.
+        try fm.createDirectory(at:root.appendingPathComponent("empty"),withIntermediateDirectories:false)
+        _=try inventory.reconcile(rootID:"source",root:root,eventID:3)
+        XCTAssertTrue(try journal.pending().contains{$0.relativePath=="empty" && $0.kind == .upsert})
+        // File contents are still tracked even with a parent mtime change.
+        try Data([4,5,6,7]).write(to:new)
+        _=try inventory.reconcile(rootID:"source",root:root,subtree:folder,eventID:4)
+        XCTAssertTrue(try journal.pending().contains{$0.relativePath=="photos/new.jpg" && $0.kind == .upsert})
+    }
+
     func testV0193FourFileRenameDoesNotDuplicatePendingPaths() throws {
         let (base,root,db)=try temporaryFixture()
         defer { try? FileManager.default.removeItem(at:base) }
