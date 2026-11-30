@@ -559,6 +559,228 @@ final class RealNameReproductionTests: XCTestCase {
         }
     }
 
+
+    // User-requested matrix: two independent mappings, five folders
+    // and four files (2 JPG, 1 DNG, 1 PSD) per folder, empty DB/target.
+    // Small synthetic payloads test exact names and byte integrity, not codecs.
+    private func userTwoSourceScenario(_ scenario:String,smb:Bool)throws {
+        try withFixture(smb:smb) { baseSource,baseTarget,baseRaw,path,helper in
+            let rootIDs=["prova1","prova2"]
+            let initialBad=scenario=="initial" || scenario=="combined"
+            var sources:[URL]=[],targets:[URL]=[],raws:[URL]=[]
+            var expected:[[String:Data]]=[[:],[:]]
+            let leaves=["Foto1.jpg","Foto2.jpg","Raw.dng","Modifica.psd"]
+            for index in 0..<2 {
+                let src=baseSource.appendingPathComponent(rootIDs[index])
+                let dst=baseTarget.appendingPathComponent(rootIDs[index])
+                let raw=baseRaw.appendingPathComponent(rootIDs[index])
+                try fm.createDirectory(at:src,withIntermediateDirectories:false)
+                try fm.createDirectory(at:dst,withIntermediateDirectories:false)
+                sources.append(src);targets.append(dst);raws.append(raw)
+                for n in 1...5 {
+                    let folder=initialBad && n==1 ? "Cartella1." : initialBad && n==2 ? "Cartella2 " : "Cartella\(n)"
+                    for leaf in leaves {
+                        let name=initialBad && n==3 && leaf=="Foto1.jpg" ? "Foto1.jpg " :
+                            initialBad && n==4 && leaf=="Foto2.jpg" ? "Foto2?.jpg" : leaf
+                        let rel=folder+"/"+name
+                        let bytes=Data((rootIDs[index]+"/"+rel).utf8)
+                        let url=src.appendingPathComponent(rel)
+                        try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+                        try bytes.write(to:url)
+                        try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:1_700_000_000)],ofItemAtPath:url.path)
+                        expected[index][rel]=bytes
+                    }
+                }
+            }
+            let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inventory.experimentalSourceNameLineage=false
+            inventory.experimentalLineageQueueProtection=false
+            inventory.experimentalSelectiveNameExceptions=true
+            journal.experimentalSourceNameLineage=false
+            var maps:[MountedFolderMapping]=[]
+            for index in 0..<2 {
+                _=try inventory.reconcile(rootID:rootIDs[index],root:sources[index],origin:.initialInventory)
+                maps.append(try MountedFolderMapping(rootID:rootIDs[index],source:sources[index],target:targets[index]))
+            }
+            try journal.verifyDirectoryBindings(maps,allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:maps)
+            let ready=expectation(description:"Two real monitor roots ready")
+            ready.assertForOverFulfill=false
+            let monitor=LocalMonitorService { u in if u.monitoring {ready.fulfill()} }
+            monitor.start(roots:rootIDs.indices.map{MonitorRoot(id:rootIDs[$0],url:sources[$0])},databasePath:path)
+            defer {
+                monitor.stop()
+                let stopped=expectation(description:"Two-root monitor stopped")
+                monitor.afterStopped{stopped.fulfill()}
+                wait(for:[stopped],timeout:20)
+            }
+            wait(for:[ready],timeout:20)
+            XCTAssertTrue(monitor.safetyGate.isReady)
+            func eventually(_ query:String,_ count:Int)throws {
+                let deadline=Date().addingTimeInterval(20)
+                while Date()<deadline {
+                    if monitor.safetyGate.isReady,(try? scalarForReproduction(path,query))==count {
+                        Thread.sleep(forTimeInterval:0.3)
+                        if monitor.safetyGate.isReady,(try? scalarForReproduction(path,query))==count {return}
+                    }
+                    Thread.sleep(forTimeInterval:0.1)
+                }
+                XCTAssertEqual(try scalarForReproduction(path,query),count,query)
+                XCTAssertTrue(monitor.safetyGate.isReady)
+            }
+            func rels(_ index:Int)throws->[IncompatibleName] {
+                try NameRectification.localMaintenanceRows(inventory.incompatibleNames(rootID:rootIDs[index],sourcePath:sources[index].path),journal:journal)
+            }
+            func replaceExpected(_ index:Int,_ old:String,_ new:String) {
+                let snapshot=expected[index]
+                for (key,value) in snapshot where key==old || key.hasPrefix(old+"/") {
+                    expected[index].removeValue(forKey:key)
+                    expected[index][new+String(key.dropFirst(old.count))]=value
+                }
+            }
+            func observedRename(_ index:Int,_ old:String,_ new:String)throws {
+                try fm.moveItem(at:sources[index].appendingPathComponent(old),to:sources[index].appendingPathComponent(new))
+                replaceExpected(index,old,new)
+                try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='"+rootIDs[index]+"' AND relative_path='"+new+"'",1)
+            }
+            func rectify(_ pairs:[[(String,String)]])throws {
+                let names=try rels(0)+rels(1)
+                for index in 0..<2 {
+                    XCTAssertEqual(Set(try rels(index).map(\.relativePath)),Set(pairs[index].map{$0.0}))
+                }
+                let result=try monitor.rectifyQueuedNames(names,pendingOnly:false,shouldContinue:{true})
+                XCTAssertEqual(result.sourceRenamed,pairs.reduce(0){$0+$1.count})
+                XCTAssertEqual(result.failed,0)
+                for index in 0..<2 {
+                    for (old,new) in pairs[index] {replaceExpected(index,old,new)}
+                }
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
+            }
+            func snapshot(_ label:String)throws {
+                let jobs=try journal.pending(limit:1000)
+                for index in 0..<2 {
+                    let own=jobs.filter{$0.rootID==rootIDs[index]}
+                    let bad=try rels(index)
+                    let invalid=own.filter{!WindowsPathSafety.validRelativePath($0.relativePath)}
+                    let active=try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception WHERE root_id='"+rootIDs[index]+"'")
+                    print("V0198_USER scenario=\(scenario) phase=\(label) root=\(rootIDs[index]) upserts=\(own.filter{$0.kind == .upsert}.count) deletes=\(own.filter{$0.kind == .delete}.count) incompatible=\(bad.count) invalid_upserts=\(invalid.filter{$0.kind == .upsert}.count) invalid_deletes=\(invalid.filter{$0.kind == .delete}.count) active=\(active)")
+                    for job in own {print("V0198_USER_JOB phase=\(label) root=\(rootIDs[index]) kind=\(job.kind) path=\(job.relativePath.debugDescription)")}
+                }
+                try dumpState(path,journal,scenario+"-"+label)
+            }
+            func disk(_ root:URL)throws->[String:Data] {
+                // Raw Samba backing path: do not infer literal absence
+                // from an SMB alias or a case-insensitive lookup.
+                var result:[String:Data]=[:]
+                func walk(_ dir:URL,_ prefix:String)throws {
+                    for url in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey]) {
+                        let rel=prefix+url.lastPathComponent
+                        let props=try url.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+                        XCTAssertNotEqual(props.isSymbolicLink,true)
+                        if props.isDirectory==true {try walk(url,rel+"/")}
+                        else {result[rel]=try Data(contentsOf:url)}
+                    }
+                }
+                try walk(root,"")
+                return result
+            }
+            func verifyExact(_ label:String)throws {
+                for index in 0..<2 {
+                    let actual=try disk(raws[index])
+                    XCTAssertEqual(actual,expected[index],"\(scenario) \(label) \(rootIDs[index])")
+                    XCTAssertEqual(actual.count,20)
+                    XCTAssertEqual(try fm.contentsOfDirectory(atPath:raws[index].path).count,5)
+                    XCTAssertTrue(actual.keys.allSatisfy{WindowsPathSafety.validRelativePath($0)})
+                    XCTAssertEqual(try disk(sources[index]),expected[index])
+                }
+                XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"\(scenario) \(label) queue must be empty")
+                XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0,"No active guards after fully matched episode")
+            }
+            try audit(session,.quick)
+            try snapshot("after-quick")
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            let consent=try MirrorAuthorization.capture(journal:journal,mappings:maps)
+            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
+                policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                authorization:consent,transferEngine:.rcloneDirect(helper))
+            func cycle(_ label:String)throws {
+                try ordinaryCycle(journal,maps[0],worker,mirror,scenario+"-"+label,additionalMappings:[maps[1]])
+                try snapshot(label)
+            }
+            if initialBad {
+                let fixes=[("Cartella1.","Cartella1-"),("Cartella2 ","Cartella2"),
+                    ("Cartella3/Foto1.jpg ","Cartella3/Foto1.jpg"),("Cartella4/Foto2?.jpg","Cartella4/Foto2-.jpg")]
+                try rectify([fixes,fixes])
+                try snapshot("initial-rectified-before-copy")
+                try cycle("initial-sync")
+                try verifyExact("initial-sync")
+                if scenario=="initial" {
+                    try cycle("idle")
+                    try verifyExact("idle")
+                    return
+                }
+            } else if scenario=="published" {
+                try cycle("baseline-sync")
+                try verifyExact("baseline-sync")
+            }
+            let oldPublished=scenario=="before-first" ? nil : expected
+            // One directory and two leaf files per source (six incompatible
+            // roots, 14 affected objects). For combined, reuse exact old names.
+            let renamePairs:[[(String,String)]]
+            let fixPairs:[[(String,String)]]
+            if scenario=="combined" {
+                renamePairs=[[("Cartella1-","Cartella1."),("Cartella3/Foto1.jpg","Cartella3/Foto1.jpg "),("Cartella4/Foto2-.jpg","Cartella4/Foto2?.jpg")],
+                    [("Cartella2","Cartella2 "),("Cartella3/Foto1.jpg","Cartella3/Foto1.jpg "),("Cartella4/Foto2-.jpg","Cartella4/Foto2?.jpg")]]
+                fixPairs=renamePairs.map{$0.map{($0.1,$0.0)}}
+            } else {
+                renamePairs=[[("Cartella1","Cartella1."),("Cartella3/Foto1.jpg","Cartella3/Foto1.jpg "),("Cartella4/Foto2.jpg","Cartella4/Foto2?.jpg")],
+                    [("Cartella2","Cartella2 "),("Cartella3/Foto1.jpg","Cartella3/Foto1.jpg "),("Cartella4/Foto2.jpg","Cartella4/Foto2?.jpg")]]
+                fixPairs=[[("Cartella1.","Cartella1-"),("Cartella3/Foto1.jpg ","Cartella3/Foto1.jpg"),("Cartella4/Foto2?.jpg","Cartella4/Foto2-.jpg")],
+                    [("Cartella2 ","Cartella2"),("Cartella3/Foto1.jpg ","Cartella3/Foto1.jpg"),("Cartella4/Foto2?.jpg","Cartella4/Foto2-.jpg")]]
+            }
+            for index in 0..<2 {
+                for (old,new) in renamePairs[index] {try observedRename(index,old,new)}
+            }
+            try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",6)
+            try snapshot("monitor-invalid")
+            // Intentionally synchronize BEFORE correcting, as requested.
+            try cycle("invalid-sync")
+            for index in 0..<2 {
+                let actual=try disk(raws[index])
+                XCTAssertTrue(actual.keys.allSatisfy{WindowsPathSafety.validRelativePath($0)},"Invalid literal must not be copied")
+                if let oldPublished {
+                    XCTAssertEqual(actual,oldPublished[index],"Published originals must survive invalid excursion")
+                } else {
+                    let allowed=expected[index].filter{WindowsPathSafety.validRelativePath($0.key)}
+                    XCTAssertEqual(actual,allowed,"Other compatible files must copy")
+                }
+                XCTAssertEqual(try rels(index).count,3)
+            }
+            try rectify(fixPairs)
+            try snapshot("monitor-rectified-before-copy")
+            try cycle("rectified-sync")
+            try verifyExact("rectified-sync")
+            try cycle("idle")
+            try verifyExact("idle")
+            if scenario=="combined" {
+                for index in 0..<2 {
+                    try observedRename(index,"Cartella5","Cartella5-nuova")
+                }
+                try cycle("compatible-after-combined")
+                try verifyExact("compatible-after-combined")
+            }
+        }
+    }
+
+    func testV0198UserInitialSMB()throws {try userTwoSourceScenario("initial",smb:true)}
+    func testV0198UserBeforeFirstSMB()throws {try userTwoSourceScenario("before-first",smb:true)}
+    func testV0198UserPublishedSMB()throws {try userTwoSourceScenario("published",smb:true)}
+    func testV0198UserCombinedSMB()throws {try userTwoSourceScenario("combined",smb:true)}
+    func testV0198UserInitialLocal()throws {try userTwoSourceScenario("initial",smb:false)}
+    func testV0198UserBeforeFirstLocal()throws {try userTwoSourceScenario("before-first",smb:false)}
+    func testV0198UserPublishedLocal()throws {try userTwoSourceScenario("published",smb:false)}
+    func testV0198UserCombinedLocal()throws {try userTwoSourceScenario("combined",smb:false)}
+
     func testV0198RepeatedIncompatibleRenameLocal()throws {try postInitialMonitorRenames(smb:false,invalidAgain:true)}
     func testV0198RepeatedIncompatibleRenameSMB()throws {try postInitialMonitorRenames(smb:true,invalidAgain:true)}
     func testV0198CompatibleRenameAfterInitialCorrectionLocal()throws {try postInitialMonitorRenames(smb:false,invalidAgain:false)}
