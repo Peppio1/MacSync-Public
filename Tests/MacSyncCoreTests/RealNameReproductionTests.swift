@@ -244,4 +244,135 @@ final class RealNameReproductionTests: XCTestCase {
     }
     func testFileNamesLocal()throws {try fileNames(smb:false)}
     func testFileNamesSMB()throws {try fileNames(smb:true)}
+
+    // Exercise the same ordering as the app controller, without an archive
+    // audit after the initial baseline. No destructive changes to real data.
+    private func ordinaryCycle(_ journal:ChangeJournal,_ map:MountedFolderMapping,
+                               _ worker:MountedFolderCopyWorker,_ mirror:MirrorDeletionWorker,
+                               _ label:String)throws {
+        let upper=try journal.queueSequence()
+        let copied=try worker.runCycle(enabled:true,pageSize:100,throughID:upper)
+        XCTAssertEqual(copied.failed,0)
+        if !copied.interrupted,try journal.pendingUploads(limit:1).isEmpty {
+            let targeted=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:upper)
+            let page=try journal.pendingDeletePage(afterID:0,throughID:upper,
+                previousLength:Int64.max,previousID:0,limit:1000)
+            let eligible=page.filter {
+                WindowsPathSafety.validRelativePath($0.relativePath) ||
+                (WindowsPathSafety.validDeletionPath($0.relativePath) &&
+                ["apfs","hfs"].contains(map.targetVolume.fileSystem.lowercased()))
+            }
+            let absent=try journal.acknowledgeAbsentAuditDeletes(eligible,mappings:[map],shouldContinue:{true})
+            try mirror.verifyBeforeSynchronization()
+            let deleted=try mirror.runCycle(pageSize:100,throughID:upper,priorAbsenceCandidates:eligible)
+            print("V0197_CYCLE \(label) targeted=\(targeted) absent=\(absent) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred)")
+        }
+        let pending=try journal.pending(limit:1000)
+        print("V0197_PENDING \(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count)")
+    }
+
+    private func publishedExcursion(smb:Bool,automatic:Bool)throws {
+        try withFixture(smb:smb) { source,target,raw,path,helper in
+            let originals=["restore","change","keep"]
+            for name in originals {for k in 0..<3 {try put(name+"/p-\(k).jpg",under:source)}}
+            try put("leaf.jpg",under:source)
+            let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inventory.experimentalSourceNameLineage=false
+            inventory.experimentalLineageQueueProtection=false
+            inventory.experimentalSelectiveNameExceptions=true
+            journal.experimentalSourceNameLineage=false
+            _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:[map])
+            try audit(session,.quick)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            XCTAssertEqual(try worker.runCycle(enabled:true).copied,13)
+            // Clean matching baseline before creating the temporary excursion.
+            try audit(session,.quick)
+            let consent=try MirrorAuthorization.capture(journal:journal,mappings:[map])
+            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:[map],
+                policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                authorization:consent,transferEngine:.rcloneDirect(helper))
+            for (a,b) in [("restore","restore "),("change","change."),("leaf.jpg","leaf.jpg ")] {
+                try fm.moveItem(at:source.appendingPathComponent(a),to:source.appendingPathComponent(b))
+            }
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            let bad=try inventory.incompatibleNames(rootID:"photos",sourcePath:source.path)
+            XCTAssertEqual(Set(bad.map(\.relativePath)),Set(["restore ","change.","leaf.jpg "]))
+            // While invalid, the original valid copies must survive.
+            try ordinaryCycle(journal,map,worker,mirror,"invalid-excursion")
+            for name in originals {XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent(name+"/p-0.jpg").path))}
+            XCTAssertTrue(fm.fileExists(atPath:raw.appendingPathComponent("leaf.jpg").path))
+            XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{["restore ","change.","leaf.jpg "].contains($0)})
+            if automatic {
+                let r=try NameRectification.executeLocal(items:bad,roots:["photos":source.path],journal:journal,log:log)
+                XCTAssertEqual(r.sourceRenamed,3);XCTAssertEqual(r.failed,0)
+            } else {
+                for (a,b) in [("restore ","restore"),("change.","change-"),("leaf.jpg ","leaf.jpg")] {
+                    try fm.moveItem(at:source.appendingPathComponent(a),to:source.appendingPathComponent(b))
+                }
+            }
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            try ordinaryCycle(journal,map,worker,mirror,"rectified")
+            try ordinaryCycle(journal,map,worker,mirror,"next-cycle")
+            for k in 0..<3 {
+                XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("restore/p-\(k).jpg")),Data("restore/p-\(k).jpg".utf8))
+                XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("change-/p-\(k).jpg")),Data("change/p-\(k).jpg".utf8))
+                XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("keep/p-\(k).jpg")),Data("keep/p-\(k).jpg".utf8))
+            }
+            XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("leaf.jpg")),Data("leaf.jpg".utf8))
+            XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent("change").path),"Old compatible path must be removed after new copy")
+            try dumpState(path,journal,"v0197-excursion")
+            XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No obsolete deletes after normal cycles without QUICK")
+        }
+    }
+    func testV0197PublishedExcursionAutomaticLocal()throws {try publishedExcursion(smb:false,automatic:true)}
+    func testV0197PublishedExcursionManualSMB()throws {try publishedExcursion(smb:true,automatic:false)}
+    func testV0197PublishedExcursionAutomaticSMB()throws {try publishedExcursion(smb:true,automatic:true)}
+
+    private func ordinaryRemoval(smb:Bool)throws {
+        try withFixture(smb:smb) { source,target,raw,path,helper in
+            for name in ["remove/a.jpg","remove/sub/b.jpg","move/c.jpg","keep.jpg","file.jpg"] {try put(name,under:source)}
+            let inventory=try LocalInventory(path:path),journal=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
+            inventory.experimentalSourceNameLineage=false
+            inventory.experimentalLineageQueueProtection=false
+            inventory.experimentalSelectiveNameExceptions=true
+            journal.experimentalSourceNameLineage=false
+            _=try inventory.reconcile(rootID:"photos",root:source,origin:.initialInventory)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            try journal.verifyDirectoryBindings([map],allowNewTarget:true)
+            let session=try SeededArchiveSession(database:URL(fileURLWithPath:path),mappings:[map])
+            try audit(session,.quick)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            XCTAssertEqual(try worker.runCycle(enabled:true).failed,0)
+            try audit(session,.quick)
+            let consent=try MirrorAuthorization.capture(journal:journal,mappings:[map])
+            let mirror=try MirrorDeletionWorker(journal:journal,manifest:RecoveryManifest(path:path),log:log,mappings:[map],
+                policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                authorization:consent,transferEngine:.rcloneDirect(helper))
+            try put("never-published /child.jpg",under:source)
+            try put("never-published.jpg ",under:source)
+            try put("not-copied/a.jpg",under:source)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            // Create then remove before any transfer, plus ordinary published removal and rename.
+            for name in ["never-published ","never-published.jpg ","not-copied","remove","file.jpg"] {
+                try fm.removeItem(at:source.appendingPathComponent(name))
+            }
+            try fm.moveItem(at:source.appendingPathComponent("move"),to:source.appendingPathComponent("moved"))
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            try dumpState(path,journal,"v0197-before-cycle")
+            try ordinaryCycle(journal,map,worker,mirror,"ordinary-removal")
+            try ordinaryCycle(journal,map,worker,mirror,"ordinary-removal-next")
+            for name in ["remove","file.jpg","move","not-copied","never-published ","never-published.jpg "] {
+                XCTAssertFalse(try fm.contentsOfDirectory(atPath:raw.path).contains{Array($0.utf8)==Array(name.utf8)})
+            }
+            XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("moved/c.jpg")),Data("move/c.jpg".utf8))
+            XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("keep.jpg")),Data("keep.jpg".utf8))
+            try dumpState(path,journal,"v0197-ordinary-removal")
+            XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No QUICK needed for ordinary deletion or never-published paths")
+        }
+    }
+    func testV0197OrdinaryRemovalLocal()throws {try ordinaryRemoval(smb:false)}
+    func testV0197OrdinaryRemovalSMB()throws {try ordinaryRemoval(smb:true)}
 }

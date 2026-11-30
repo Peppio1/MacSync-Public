@@ -1,0 +1,45 @@
+name: MacSync v0.19.7 baseline deletion provenance reproduction
+on:
+  push:
+    branches: [probe-v0197-delete-provenance]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Baseline native excursion and ordinary removals
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*Local'
+  smb:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Baseline SMB excursion and ordinary removals
+        run: swift test -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0197.*SMB|RealNameReproductionTests/testFileNamesSMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected'
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
