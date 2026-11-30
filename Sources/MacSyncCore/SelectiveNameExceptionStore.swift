@@ -421,7 +421,12 @@ enum SelectiveNameExceptionStore {
                       AND d.identity=?4 AND e.state='incompatible' AND e.current_path IS NOT NULL
                       AND (d.relative_path=e.original_path OR instr(d.relative_path,e.original_path||'/')=1)
                       AND ?3=e.current_path||substr(d.relative_path,length(e.original_path)+1)))
-              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=?1 AND c.relative_path=?3)
+              -- Earlier closed DELETEs under an existing literal quarantine
+              -- are not evidence of publication in this new episode.
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=?1 AND c.relative_path=?3
+                AND (c.completed=0 OR c.kind<>'delete' OR NOT EXISTS(
+                  SELECT 1 FROM selective_smb_quarantine h WHERE h.root_id=c.root_id
+                    AND (h.path=c.relative_path OR instr(c.relative_path,h.path||'/')=1))))
               AND NOT EXISTS(SELECT 1 FROM file_inventory f WHERE f.root_id=?1 AND f.lineage_observed_identity=?4
                   AND (?6 IS NULL OR f.relative_path<>?6))
               AND (?6 IS NULL OR EXISTS(SELECT 1 FROM selective_name_detached d
@@ -474,7 +479,10 @@ enum SelectiveNameExceptionStore {
             JOIN change_queue c ON c.id=x.job_id AND c.root_id=x.root_id AND c.relative_path=x.path
             WHERE x.root_id=?1 AND x.source_binding=?2 AND x.path=?3 AND x.identity=?4
               AND c.completed=0 AND c.kind='upsert' AND c.origin='source_monitor'
-              AND NOT EXISTS(SELECT 1 FROM change_queue other WHERE other.root_id=?1 AND other.relative_path=?3 AND other.id<>c.id)
+              AND NOT EXISTS(SELECT 1 FROM change_queue other WHERE other.root_id=?1 AND other.relative_path=?3 AND other.id<>c.id
+                AND (other.completed=0 OR other.kind<>'delete' OR other.id>=c.id OR NOT EXISTS(
+                  SELECT 1 FROM selective_smb_quarantine h WHERE h.root_id=other.root_id
+                    AND (h.path=other.relative_path OR instr(other.relative_path,h.path||'/')=1))))
               AND NOT EXISTS(SELECT 1 FROM publication_intents p WHERE p.root_id=?1 AND p.relative_path=?3)
               AND NOT EXISTS(SELECT 1 FROM transfer_recovery r WHERE r.root_id=?1 AND r.relative_path=?3)
               AND NOT EXISTS(SELECT 1 FROM upload_retry r WHERE r.root_id=?1 AND (r.scope='root' OR r.job_id=c.id))
@@ -1558,6 +1566,23 @@ enum SelectiveNameExceptionStore {
         let new:String
     }
 
+    // Cheap SQLite gate: ordinary cycles without a moved exception or
+    // a current-episode returned receipt perform no new filesystem reads.
+    static func hasRectifiedCycleExceptions(_ db:OpaquePointer,root:String)throws->Bool {
+        guard try installed(db),try restorationInstalled(db) else {return false}
+        let q=try prepare(db,"""
+            SELECT 1 FROM selective_name_exception e WHERE e.root_id=?1 AND
+              (e.state='moved' OR (e.state='returned' AND EXISTS(
+                 SELECT 1 FROM selective_retired_invalid r WHERE r.exception_id=e.id AND r.identity=e.identity)))
+              LIMIT 1;
+            """)
+        defer {sqlite3_finalize(q)}
+        try bind(root,1,q,db)
+        let rc=sqlite3_step(q)
+        guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+        return rc==SQLITE_ROW
+    }
+
     static func invalidMoveCandidates(_ db:OpaquePointer,root:String,source:String,target:String,throughID:Int64)throws->[InvalidMoveCandidate] {
         guard try installed(db),try restorationInstalled(db),try !rootUncertain(db,root:root) else {return []}
         let q=try prepare(db,"""
@@ -1570,7 +1595,17 @@ enum SelectiveNameExceptionStore {
                     (c.relative_path>=e.original_path||'/' AND c.relative_path<e.original_path||'0')))
                 OR EXISTS(SELECT 1 FROM selective_retired_invalid r WHERE r.exception_id=e.id
                     AND r.path=e.original_path AND r.identity=e.identity))
-            ORDER BY e.id;
+            UNION ALL
+            SELECT e.id,g.path,e.current_path FROM selective_name_exception e
+            JOIN selective_name_guard g ON g.exception_id=e.id AND g.path<>e.original_path
+            JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=g.path AND r.identity=e.identity
+            WHERE e.root_id=?1 AND e.source_binding=?2 AND e.target_binding=?3
+              AND e.state='returned' AND e.current_path=e.original_path AND e.identity IS NOT NULL
+              AND e.observed_sequence IS NOT NULL AND e.observed_sequence<?4
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard other WHERE other.exception_id=e.id
+                AND other.path<>e.original_path AND other.path<>g.path)
+            ORDER BY 1;
             """)
         defer {sqlite3_finalize(q)}
         try bind(root,1,q,db);try bind(source,2,q,db);try bind(target,3,q,db)
@@ -1819,6 +1854,102 @@ enum SelectiveNameExceptionStore {
             }
         }
         return retired
+    }
+
+
+    /// A valid original has returned after a locally proven invalid excursion.
+    /// This path releases ONLY the active veto; it neither deletes anything
+    /// nor completes a DELETE. The literal quarantine survives. The caller
+    /// has already staged and matched the exact current subtree on both sides
+    /// and revalidated the same inventory/queue checkpoint in its transaction.
+    static func releaseReturnedAfterCycle(_ db:OpaquePointer,root:String,source:String,target:String,
+        candidate:InvalidMoveCandidate,throughID:Int64,matched:(String)throws->Bool,
+        shouldContinue:()->Bool)throws->Bool {
+        guard sqlite3_get_autocommit(db)==0,shouldContinue(),
+              !WindowsPathSafety.validRelativePath(candidate.old),
+              WindowsPathSafety.validRelativePath(candidate.new),
+              try !rootUncertain(db,root:root) else {return false}
+        let q=try prepare(db,"""
+            SELECT e.observed_sequence FROM selective_name_exception e
+            JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
+            JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target' AND t.stamp=e.target_binding
+            JOIN file_inventory f ON f.root_id=e.root_id AND f.relative_path=e.original_path
+                 AND f.kind=e.kind AND f.lineage_observed_identity=e.identity
+            JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=?5 AND r.identity=e.identity
+            JOIN selective_smb_quarantine h ON h.root_id=e.root_id AND h.path=r.path
+            WHERE e.id=?1 AND e.root_id=?2 AND e.source_binding=?3 AND e.target_binding=?4
+              AND e.state='returned' AND e.original_path=?6 AND e.current_path=e.original_path
+              AND e.observed_sequence IS NOT NULL AND e.observed_sequence<?7
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=?5)
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=?6)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>?5 AND g.path<>?6)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_exception other WHERE other.id<>e.id AND other.root_id=e.root_id AND other.identity=e.identity)
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                 AND (c.kind='upsert' OR c.relative_path=?5 OR instr(c.relative_path,?5||'/')=1
+                    OR instr(?5,c.relative_path||'/')=1 OR c.relative_path=?6
+                    OR instr(c.relative_path,?6||'/')=1 OR instr(?6,c.relative_path||'/')=1));
+            """)
+        defer {sqlite3_finalize(q)}
+        guard sqlite3_bind_int64(q,1,candidate.id)==SQLITE_OK else {throw fail(db)}
+        try bind(root,2,q,db);try bind(source,3,q,db);try bind(target,4,q,db)
+        try bind(candidate.old,5,q,db);try bind(candidate.new,6,q,db)
+        guard sqlite3_bind_int64(q,7,throughID)==SQLITE_OK else {throw fail(db)}
+        let rc=sqlite3_step(q)
+        guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+        guard rc==SQLITE_ROW else {return false}
+        let floor=sqlite3_column_int64(q,0)
+        sqlite3_reset(q)
+        let overlap=try prepare(db,"""
+            SELECT 1 FROM selective_name_guard g WHERE g.root_id=?1 AND g.exception_id<>?2
+              AND (g.folded=?3 OR instr(g.folded,?3||'/')=1 OR instr(?3,g.folded||'/')=1
+                OR g.folded=?4 OR instr(g.folded,?4||'/')=1 OR instr(?4,g.folded||'/')=1) LIMIT 1;
+            """)
+        defer {sqlite3_finalize(overlap)}
+        try bind(root,1,overlap,db)
+        guard sqlite3_bind_int64(overlap,2,candidate.id)==SQLITE_OK else {throw fail(db)}
+        try bind(fold(candidate.old),3,overlap,db);try bind(fold(candidate.new),4,overlap,db)
+        let overlapRC=sqlite3_step(overlap)
+        guard overlapRC==SQLITE_ROW || overlapRC==SQLITE_DONE else {throw fail(db)}
+        guard overlapRC==SQLITE_DONE else {return false}
+        // Every detached object must still be the same identity and have a
+        // fresh completed compatible publication, never an old ledger entry.
+        // No shortcuts based on a globally empty queue or historical receipts.
+        let captured=try prepare(db,"""
+            SELECT d.relative_path, f.relative_path IS NOT NULL AND d.identity IS NOT NULL
+              AND f.lineage_observed_identity=d.identity AND f.kind=d.kind
+              AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                WHERE c.root_id=?2 AND c.relative_path=d.relative_path AND c.id>?3 AND c.id<=?4
+                  AND c.kind='upsert' AND c.completed=1 AND c.origin='source_monitor'
+                  AND NOT EXISTS(SELECT 1 FROM change_queue later WHERE later.root_id=c.root_id
+                      AND later.relative_path=c.relative_path AND later.id>c.id))
+            FROM selective_name_detached d LEFT JOIN file_inventory f
+              ON f.root_id=?2 AND f.relative_path=d.relative_path WHERE d.exception_id=?1;
+            """)
+        defer {sqlite3_finalize(captured)}
+        guard sqlite3_bind_int64(captured,1,candidate.id)==SQLITE_OK else {throw fail(db)}
+        try bind(root,2,captured,db)
+        guard sqlite3_bind_int64(captured,3,floor)==SQLITE_OK,sqlite3_bind_int64(captured,4,throughID)==SQLITE_OK else {throw fail(db)}
+        var rootSeen=false
+        var step=sqlite3_step(captured)
+        while step==SQLITE_ROW {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            let path=try string(captured,0)
+            guard sqlite3_column_int(captured,1)==1,
+                  (exact(path,candidate.new) || Data(path.utf8).starts(with:Data((candidate.new+"/").utf8))),
+                  try matched(path) else {return false}
+            if exact(path,candidate.new) {rootSeen=true}
+            step=sqlite3_step(captured)
+        }
+        guard step==SQLITE_DONE else {throw fail(db)}
+        guard rootSeen,shouldContinue() else {return false}
+        for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+            let column=table=="selective_name_exception" ? "id":"exception_id"
+            let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
+            defer {sqlite3_finalize(remove)}
+            guard sqlite3_bind_int64(remove,1,candidate.id)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else {throw fail(db)}
+        }
+        return true
     }
 
     static func resolveAuditedRestorations(_ db:OpaquePointer,root:String,

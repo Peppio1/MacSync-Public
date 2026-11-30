@@ -2376,7 +2376,7 @@ public final class ChangeJournal {
             guard shouldContinue() else {throw SeedVerificationError.cancelled}
             guard ["apfs","hfs","smbfs"].contains(map.targetVolume.fileSystem.lowercased()) else {continue}
             // Most cycles have no exception at all: avoid filesystem calls.
-            guard try selectiveMovedExceptionsPending(rootID:map.rootID) else {continue}
+            guard try SelectiveNameExceptionStore.hasRectifiedCycleExceptions(connection,root:map.rootID) else {continue}
             try verifyDirectoryBindings([map])
             let sourceBinding=try DirectoryBinding.encoded(map.source),targetBinding=try DirectoryBinding.encoded(map.target)
             let candidates=try SelectiveNameExceptionStore.invalidMoveCandidates(connection,root:map.rootID,
@@ -2464,15 +2464,21 @@ public final class ChangeJournal {
                        try streamedRectifiedSubtreeMatches(rootID:map.rootID,path:candidate.new,count:sourceCount,shouldContinue:shouldContinue) {
                         let exists=try prepare("SELECT 1 FROM temp.rectified_cycle_probe WHERE side=0 AND path=?;")
                         defer {sqlite3_finalize(exists)}
-                        count=try SelectiveNameExceptionStore.retireAuditedInvalidMoves(connection,root:map.rootID,
-                            source:sourceBinding,target:targetBinding,sourceRows:[],targetRows:[],
-                            onlyExceptionID:candidate.id,throughID:throughID,streamedProof:{ path in
-                                sqlite3_reset(exists);sqlite3_clear_bindings(exists)
-                                try self.bind(path,at:1,in:exists)
-                                let rc=sqlite3_step(exists)
-                                guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw self.databaseFailure()}
-                                return rc==SQLITE_ROW
-                            },shouldContinue:shouldContinue)
+                        func matched(_ path:String)throws->Bool {
+                            sqlite3_reset(exists);sqlite3_clear_bindings(exists)
+                            try self.bind(path,at:1,in:exists)
+                            let rc=sqlite3_step(exists)
+                            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw self.databaseFailure()}
+                            return rc==SQLITE_ROW
+                        }
+                        if try !SelectiveNameExceptionStore.releaseReturnedAfterCycle(connection,root:map.rootID,
+                            source:sourceBinding,target:targetBinding,candidate:candidate,throughID:throughID,
+                            matched:matched,shouldContinue:shouldContinue) {
+                            count=try SelectiveNameExceptionStore.retireAuditedInvalidMoves(connection,root:map.rootID,
+                                source:sourceBinding,target:targetBinding,sourceRows:[],targetRows:[],
+                                onlyExceptionID:candidate.id,throughID:throughID,streamedProof:matched,
+                                shouldContinue:shouldContinue)
+                        }
                     }
                     guard shouldContinue() else {throw SeedVerificationError.cancelled}
                     try execute("COMMIT;")

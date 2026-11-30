@@ -447,6 +447,40 @@ final class RealNameReproductionTests: XCTestCase {
             try ordinaryCycle(journal,map,worker,mirror,"v0198-second-followup")
             try state("v0198-second-followup")
             XCTAssertTrue(try journal.pending(limit:1000).isEmpty,"No repeated pending DELETE")
+            XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0,"No active veto left after verified rename")
+            if invalidAgain {
+                // A second excursion to the same spelling, this time
+                // manually restored; then a normal move of both directories.
+                for index in 0..<2 {
+                    try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(originals[index]))
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+originals[index]+"'",1)
+                }
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",2)
+                for index in 0..<2 {
+                    try fm.moveItem(at:source.appendingPathComponent(originals[index]),to:source.appendingPathComponent(corrected[index]))
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+corrected[index]+"'",1)
+                }
+                try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
+                try ordinaryCycle(journal,map,worker,mirror,"v0198-repeat-manual")
+                try state("v0198-repeat-manual")
+                XCTAssertTrue(try journal.pending(limit:1000).isEmpty)
+                XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0)
+                for index in 0..<2 {
+                    let final="final-\(index)"
+                    try fm.moveItem(at:source.appendingPathComponent(corrected[index]),to:source.appendingPathComponent(final))
+                    try eventually("SELECT COUNT(*) FROM file_inventory WHERE relative_path='"+final+"'",1)
+                }
+                try ordinaryCycle(journal,map,worker,mirror,"v0198-compatible-after-repeat")
+                try state("v0198-compatible-after-repeat")
+                XCTAssertTrue(try journal.pending(limit:1000).isEmpty)
+                for index in 0..<2 {
+                    XCTAssertFalse(fm.fileExists(atPath:raw.appendingPathComponent(corrected[index]).path))
+                    for k in 0..<(index==1 ? 4:3) {
+                        XCTAssertEqual(try Data(contentsOf:raw.appendingPathComponent("final-\(index)/p-\(k).jpg")),Data((originals[index]+"/p-\(k).jpg").utf8))
+                    }
+                }
+                XCTAssertGreaterThanOrEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_smb_quarantine"),2)
+            }
         }
     }
 
