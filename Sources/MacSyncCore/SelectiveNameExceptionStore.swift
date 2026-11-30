@@ -408,12 +408,74 @@ enum SelectiveNameExceptionStore {
         guard !WindowsPathSafety.validRelativePath(row.relativePath),
               let identity=row.sourceLineageIdentity else { return false }
         let birth=Double(identity.birthSeconds)+Double(identity.birthNanos)/1_000_000_000
+        let bytes=try SourceNameLineageStore.identityBytes(identity)
+        // Nested changes can alter both the directory prefix and leaf.
+        // Discover the proof only from a currently pending, independently
+        // proven invalid ancestor. The marker must still pass the original
+        // strict retirement predicate; a stale or uncertain marker is not
+        // authority. No remote absence or compatible-path proof is inferred.
+        var nestedProof=false
+        if row.relativePath.contains("/"),try !rootUncertain(db,root:root) {
+            let parents=try prepare(db,"""
+                SELECT f.relative_path,f.kind,f.lineage_observed_identity
+                FROM selective_invalid_upload x
+                JOIN file_inventory f ON f.root_id=x.root_id AND f.relative_path=x.path
+                    AND f.kind='directory' AND f.lineage_observed_identity=x.identity
+                JOIN directory_bindings t ON t.root_id=x.root_id AND t.role='target' AND t.stamp=x.target_binding
+                WHERE x.root_id=?1 AND x.source_binding=?2 AND instr(?3,x.path||'/')=1
+                  AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h JOIN selective_name_exception e ON e.id=h.exception_id
+                    WHERE e.root_id=x.root_id AND (e.original_path=x.path OR e.current_path=x.path))
+                ORDER BY length(x.path) DESC LIMIT 1;
+                """)
+            defer {sqlite3_finalize(parents)}
+            try bind(root,1,parents,db);try bind(source,2,parents,db);try bind(row.relativePath,3,parents,db)
+            let rc=sqlite3_step(parents)
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+            if rc==SQLITE_ROW,sqlite3_column_bytes(parents,2)==33,let pointer=sqlite3_column_blob(parents,2) {
+                let parent=try string(parents,0)
+                var item=TrackedItem(relativePath:parent,kind:"directory",size:0,modifiedAt:0)
+                item.storedLineageIdentity=Data(bytes:pointer,count:33)
+                if try speculativeJob(db,root:root,source:source,old:item) != nil {
+                    if departingPath==nil {
+                        // This path is newly observed in this reconciliation.
+                        // The independently proven invalid ancestor could
+                        // not have published a compatible child by this name.
+                        nestedProof=true
+                    } else if let departingPath {
+                        // A simultaneous nested rename must be the same
+                        // captured identity under this ancestor's original
+                        // scope, or an exact previously proven invalid child.
+                        let captured=try prepare(db,"""
+                            SELECT 1 FROM selective_name_exception e
+                            JOIN selective_name_detached d ON d.exception_id=e.id
+                            WHERE e.root_id=?1 AND e.source_binding=?2
+                              AND e.current_path=?3 AND e.identity=?4 AND e.kind='directory'
+                              AND e.state='incompatible'
+                              AND d.relative_path=?5 AND d.identity=?6
+                              AND instr(d.relative_path,e.original_path||'/')=1
+                              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id);
+                            """)
+                        defer {sqlite3_finalize(captured)}
+                        try bind(root,1,captured,db);try bind(source,2,captured,db);try bind(parent,3,captured,db)
+                        try bind(item.storedLineageIdentity,4,captured,db);try bind(departingPath,5,captured,db);try bind(bytes,6,captured,db)
+                        let step=sqlite3_step(captured)
+                        guard step==SQLITE_ROW || step==SQLITE_DONE else {throw fail(db)}
+                        nestedProof=step==SQLITE_ROW
+                        if !nestedProof,Data(departingPath.utf8).starts(with:Data((parent+"/").utf8)) {
+                            var previous=TrackedItem(relativePath:departingPath,kind:row.kind,size:0,modifiedAt:0)
+                            previous.storedLineageIdentity=bytes
+                            nestedProof=try speculativeJob(db,root:root,source:source,old:previous) != nil
+                        }
+                    }
+                }
+            }
+        }
         let q=try prepare(db,"""
             SELECT 1 FROM watched_roots w
             JOIN directory_bindings s ON s.root_id=w.root_id AND s.role='source' AND s.stamp=?2
             JOIN directory_bindings t ON t.root_id=w.root_id AND t.role='target' AND length(t.stamp)>0
             WHERE w.root_id=?1 AND
-              (((w.last_scan_at<?5 OR ?7=1)
+              (?8=1 OR ((w.last_scan_at<?5 OR ?7=1)
                 AND NOT EXISTS(SELECT 1 FROM selective_name_detached d JOIN selective_name_exception e ON e.id=d.exception_id
                     WHERE e.root_id=?1 AND d.identity=?4))
                OR EXISTS(SELECT 1 FROM selective_name_detached d JOIN selective_name_exception e ON e.id=d.exception_id
@@ -429,7 +491,7 @@ enum SelectiveNameExceptionStore {
                     AND (h.path=c.relative_path OR instr(c.relative_path,h.path||'/')=1))))
               AND NOT EXISTS(SELECT 1 FROM file_inventory f WHERE f.root_id=?1 AND f.lineage_observed_identity=?4
                   AND (?6 IS NULL OR f.relative_path<>?6))
-              AND (?6 IS NULL OR EXISTS(SELECT 1 FROM selective_name_detached d
+              AND (?6 IS NULL OR ?8=1 OR EXISTS(SELECT 1 FROM selective_name_detached d
                 JOIN selective_name_exception e ON e.id=d.exception_id
                 WHERE e.root_id=?1 AND e.source_binding=?2 AND e.target_binding=t.stamp
                   AND d.identity=?4 AND d.relative_path=?6 AND e.state='incompatible'
@@ -446,7 +508,8 @@ enum SelectiveNameExceptionStore {
         guard sqlite3_bind_double(q,5,birth)==SQLITE_OK else { throw fail(db) }
         if let departingPath { try bind(departingPath,6,q,db) }
         else { guard sqlite3_bind_null(q,6)==SQLITE_OK else { throw fail(db) } }
-        guard sqlite3_bind_int(q,7,cleanCheckpoint ? 1:0)==SQLITE_OK else { throw fail(db) }
+        guard sqlite3_bind_int(q,7,cleanCheckpoint ? 1:0)==SQLITE_OK,
+              sqlite3_bind_int(q,8,nestedProof ? 1:0)==SQLITE_OK else { throw fail(db) }
         let rc=sqlite3_step(q)
         guard rc==SQLITE_ROW || rc==SQLITE_DONE else { throw fail(db) }
         return rc==SQLITE_ROW

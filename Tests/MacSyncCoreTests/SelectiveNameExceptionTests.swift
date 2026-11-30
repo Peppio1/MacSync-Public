@@ -385,6 +385,53 @@ final class SelectiveNameExceptionTests:XCTestCase {
     }
 
 
+
+    func testV0198NestedInvalidChildrenRetireOnlyProvenJobs()throws {
+        try lab { source,target,path,inventory,journal in
+            let fm=FileManager.default
+            let bad=source.appendingPathComponent("phone.")
+            try fm.moveItem(at:source.appendingPathComponent("phone"),to:bad)
+            try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0.jpg"),to:bad.appendingPathComponent("sub/photo-0?.jpg"))
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            let nested="phone./sub/photo-0?.jpg"
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE path='\(nested)'"),1)
+            // While the parent is still held, add a new file under it.
+            try Data([99,98]).write(to:bad.appendingPathComponent("sub/export.jpg"))
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE path='phone./sub/export.jpg'"),1)
+            // A hidden/legacy literal object is not automatically removed
+            // merely because the local invalid job cannot publish.
+            let legacy=target.appendingPathComponent("phone./sub")
+            try fm.createDirectory(at:legacy,withIntermediateDirectories:true)
+            try Data([77]).write(to:legacy.appendingPathComponent("photo-0?.jpg"))
+            try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0?.jpg"),to:bad.appendingPathComponent("sub/photo-0-.jpg"))
+            try fm.moveItem(at:bad,to:source.appendingPathComponent("phone-"))
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:3)
+            XCTAssertFalse(try journal.pending().contains{$0.relativePath==nested && $0.kind == .delete})
+            XCTAssertFalse(try journal.pending().contains{$0.relativePath=="phone./sub/export.jpg" && $0.kind == .delete})
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_smb_quarantine WHERE path='\(nested)'"),1)
+            XCTAssertEqual(try Data(contentsOf:legacy.appendingPathComponent("photo-0?.jpg")),Data([77]))
+        }
+    }
+
+    func testV0198NestedUnprovenParentDoesNotSupplyProof()throws {
+        try lab { source,_,path,inventory,_ in
+            let fm=FileManager.default
+            let bad=source.appendingPathComponent("phone.")
+            try fm.moveItem(at:source.appendingPathComponent("phone"),to:bad)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:1)
+            // Simulate unavailable parent provenance, not deletion of a
+            // guard. A fresh nested rename must not borrow a missing marker.
+            var handle:OpaquePointer?
+            guard sqlite3_open_v2(path,&handle,SQLITE_OPEN_READWRITE,nil)==SQLITE_OK,let db=handle else {throw JournalError.database("Test open failed")}
+            defer {sqlite3_close(db)}
+            XCTAssertEqual(sqlite3_exec(db,"DELETE FROM selective_invalid_upload WHERE path='phone.';",nil,nil,nil),SQLITE_OK)
+            try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0.jpg"),to:bad.appendingPathComponent("sub/photo-0?.jpg"))
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE path='phone./sub/photo-0?.jpg'"),0)
+        }
+    }
+
     func testV0198UnpublishableFileEditKeepsExactJobAndRetiresOnlyThatJob()throws {
         try lab { source,target,path,inventory,journal in
             let fm=FileManager.default
