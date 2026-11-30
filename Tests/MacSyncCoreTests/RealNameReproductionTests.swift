@@ -775,6 +775,368 @@ final class RealNameReproductionTests: XCTestCase {
         }
     }
 
+
+    // Expanded checklist: deterministic source observations exercise the
+    // real inventory and transfer/mirror workers on disposable mappings.
+    // Separate existing native FSEvents tests exercise actual delivery.
+    private func extendedChecklist(_ scenario:Int,smb:Bool)throws {
+        try withFixture(smb:smb) { baseSource,baseTarget,baseRaw,path,helper in
+            let roots=["prova1","prova2"]
+            let sources=roots.map{baseSource.appendingPathComponent($0)}
+            let targets=roots.map{baseTarget.appendingPathComponent($0)}
+            let raws=roots.map{baseRaw.appendingPathComponent($0)}
+            let leaves=["a.jpg","b.jpg","c.dng","d.psd"]
+            for index in 0..<2 {
+                try fm.createDirectory(at:sources[index],withIntermediateDirectories:false)
+                try fm.createDirectory(at:targets[index],withIntermediateDirectories:false)
+                for n in 1...5 {
+                    let folder=n==1 && scenario==22 ? "Cartella1." : "Cartella\(n)"
+                    for leaf in leaves {
+                        try put(roots[index]+"/"+folder+"/"+leaf,under:baseSource)
+                    }
+                }
+            }
+            func tree(_ root:URL)throws->[String:Data] {
+                var out:[String:Data]=[:]
+                func walk(_ dir:URL,_ prefix:String)throws {
+                    for u in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey]) {
+                        let p=prefix+u.lastPathComponent
+                        let v=try u.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+                        XCTAssertNotEqual(v.isSymbolicLink,true)
+                        if v.isDirectory==true {out[p+"/"]=Data();try walk(u,p+"/")}
+                        else {out[p]=try Data(contentsOf:u)}
+                    }
+                }
+                try walk(root,"")
+                return out
+            }
+            func seed(_ i:Int)throws {
+                for name in try fm.contentsOfDirectory(atPath:sources[i].path) {
+                    let targetName=name=="Cartella1." ? "Cartella1-" : name
+                    try fm.copyItem(at:sources[i].appendingPathComponent(name),to:raws[i].appendingPathComponent(targetName))
+                }
+            }
+            if [21,22,23,24].contains(scenario) {
+                for i in 0..<2 {try seed(i)}
+            }
+            if scenario==23 {
+                // Both literal invalid spelling and corrected spelling
+                // really exist on the Samba backing filesystem.
+                try put("legacy /independent.jpg",under:raws[0])
+                try put("legacy/independent.jpg",under:raws[0])
+                try put("legacy /independent.jpg",under:sources[0])
+                // Make the corrected server copy differ from the source.
+                try Data("independent retained server data".utf8).write(to:raws[0].appendingPathComponent("legacy/independent.jpg"))
+            }
+            if scenario==24 {
+                let src=sources[0].appendingPathComponent("Cartella1/a.jpg")
+                let dst=raws[0].appendingPathComponent("Cartella1/a.jpg")
+                let bytes=try Data(contentsOf:src)
+                try Data(repeating:0x5A,count:bytes.count).write(to:dst)
+                try fm.setAttributes([.modificationDate:try XCTUnwrap(fm.attributesOfItem(atPath:src.path)[.modificationDate] as? Date)],ofItemAtPath:dst.path)
+            }
+            var database=path
+            var inv=try LocalInventory(path:database),j=try ChangeJournal(path:database),log=try SyncActivityLog(path:database)
+            func configure() {
+                inv.experimentalSourceNameLineage=false
+                inv.experimentalLineageQueueProtection=false
+                inv.experimentalSelectiveNameExceptions=true
+                j.experimentalSourceNameLineage=false
+            }
+            configure()
+            let maps=try roots.indices.map{try MountedFolderMapping(rootID:roots[$0],source:sources[$0],target:targets[$0])}
+            func initialize()throws->SeededArchiveSession {
+                for i in 0..<2 {_=try inv.reconcile(rootID:roots[i],root:sources[i],origin:.initialInventory)}
+                try j.verifyDirectoryBindings(maps,allowNewTarget:true)
+                return try SeededArchiveSession(database:URL(fileURLWithPath:database),mappings:maps)
+            }
+            var session=try initialize()
+            var event:UInt64=0
+            func observe(_ i:Int)throws {
+                event+=1
+                _=try inv.reconcile(rootID:roots[i],root:sources[i],eventID:event)
+            }
+            func observeBoth()throws {try observe(0);try observe(1)}
+            func move(_ i:Int,_ from:String,_ to:String)throws {
+                try fm.moveItem(at:sources[i].appendingPathComponent(from),to:sources[i].appendingPathComponent(to))
+                try observe(i)
+            }
+            func names(_ i:Int)throws->[IncompatibleName] {
+                try NameRectification.localMaintenanceRows(inv.incompatibleNames(rootID:roots[i],sourcePath:sources[i].path),journal:j)
+            }
+            func rectify(_ indices:[Int],expect:Int)throws {
+                var items:[IncompatibleName]=[]
+                for i in indices {items+=try names(i)}
+                let result=try NameRectification.executeLocal(items:items,roots:Dictionary(uniqueKeysWithValues:roots.indices.map{(roots[$0],sources[$0].path)}),journal:j,log:log)
+                XCTAssertEqual(result.sourceRenamed,expect,"scenario \(scenario)")
+                for i in indices {try observe(i)}
+            }
+            func worker()throws->MountedFolderCopyWorker {
+                try MountedFolderCopyWorker(journal:j,log:log,mappings:maps,minimumStableAge:0,stageEngine:.rcloneDirect(helper))
+            }
+            try audit(session,.quick)
+            var consent=try MirrorAuthorization.capture(journal:j,mappings:maps)
+            func mirror()throws->MirrorDeletionWorker {
+                try MirrorDeletionWorker(journal:j,manifest:RecoveryManifest(path:database),log:log,mappings:maps,
+                    policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
+                    authorization:consent,transferEngine:.rcloneDirect(helper))
+            }
+            func state(_ label:String)throws {
+                let pending=try j.pending(limit:1000)
+                let active=try scalarForReproduction(database,"SELECT COUNT(*) FROM selective_name_exception")
+                print("V0198_CHECK scenario=\(scenario) phase=\(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count) guards=\(active)")
+                for job in pending {print("V0198_CHECK_JOB scenario=\(scenario) phase=\(label) root=\(job.rootID) kind=\(job.kind) path=\(job.relativePath.debugDescription)")}
+            }
+            func cycle(_ label:String)throws {
+                try ordinaryCycle(j,maps[0],worker(),mirror(),"\(scenario)-"+label,additionalMappings:[maps[1]])
+                try state(label)
+            }
+            func exact(_ label:String)throws {
+                try state(label)
+                for i in 0..<2 {
+                    let a=try tree(sources[i]),b=try tree(raws[i])
+                    XCTAssertEqual(a,b,"scenario \(scenario) \(label) \(roots[i])")
+                    XCTAssertTrue(b.keys.allSatisfy{WindowsPathSafety.validRelativePath($0.hasSuffix("/") ? String($0.dropLast()):$0)})
+                }
+                XCTAssertTrue(try j.pending(limit:1000).isEmpty,"scenario \(scenario) \(label)")
+                XCTAssertEqual(try scalarForReproduction(database,"SELECT COUNT(*) FROM selective_name_exception"),0)
+            }
+            if scenario==21 {
+                try exact("seeded-quick")
+                var events=0
+                let copy=try worker()
+                copy.onEvent={_ in events+=1}
+                XCTAssertEqual(try copy.runCycle(enabled:true).copied,0)
+                XCTAssertEqual(events,0)
+                return
+            }
+            if scenario==22 {
+                try rectify([0,1],expect:2)
+                try cycle("seeded-corrected");try exact("seeded-corrected");return
+            }
+            if scenario==23 {
+                let literal=try Data(contentsOf:raws[0].appendingPathComponent("legacy /independent.jpg"))
+                let corrected=try Data(contentsOf:raws[0].appendingPathComponent("legacy/independent.jpg"))
+                // Collision/legacy content must not be blindly removed.
+                // No claim of automatic cleanup or safe overwrite here.
+                try cycle("legacy-ambiguous")
+                XCTAssertEqual(try Data(contentsOf:raws[0].appendingPathComponent("legacy /independent.jpg")),literal)
+                XCTAssertEqual(try Data(contentsOf:raws[0].appendingPathComponent("legacy/independent.jpg")),corrected)
+                return
+            }
+            if scenario==24 {
+                let src=sources[0].appendingPathComponent("Cartella1/a.jpg")
+                let dst=raws[0].appendingPathComponent("Cartella1/a.jpg")
+                let different=try Data(contentsOf:dst)
+                // Quick intentionally compares metadata, not content.
+                XCTAssertTrue(try j.pending().isEmpty)
+                XCTAssertNotEqual(try Data(contentsOf:src),different)
+                try cycle("quick-no-content-proof")
+                XCTAssertEqual(try Data(contentsOf:dst),different)
+                // Explicit queued file: existing copy worker must hash
+                // and replace it rather than accept a metadata match.
+                _=try j.enqueue(rootID:roots[0],relativePath:"Cartella1/a.jpg",kind:.upsert)
+                try cycle("queued-content-check");try exact("queued-content-check");return
+            }
+            if scenario==25 {
+                let copy=try worker()
+                var stopped=false
+                let partial=try copy.runCycle(enabled:true,pageSize:5,shouldContinue:{!stopped},onProgress:{_ in stopped=true})
+                XCTAssertTrue(partial.interrupted)
+                XCTAssertGreaterThan(partial.copied,0)
+                XCTAssertFalse(try j.pendingUploads().isEmpty)
+                // A new database is equivalent to an empty internal
+                // profile for engine rebuild; FactoryReset separately
+                // tests the real deletion of internal-only files.
+                database=baseSource.deletingLastPathComponent().appendingPathComponent("reset.sqlite").path
+                inv=try LocalInventory(path:database);j=try ChangeJournal(path:database);log=try SyncActivityLog(path:database)
+                configure();session=try initialize()
+                try audit(session,.quick)
+                consent=try MirrorAuthorization.capture(journal:j,mappings:maps)
+                try cycle("reset-rebuilt");try exact("reset-rebuilt");return
+            }
+            try cycle("baseline");try exact("baseline")
+            switch scenario {
+            case 1:
+                for leaf in leaves {try put("Nuova/"+leaf,under:sources[0])}
+                try observe(0);try move(0,"Nuova","Nuova ")
+                try cycle("invalid-before-copy")
+                XCTAssertFalse(try tree(raws[0]).keys.contains{$0.hasPrefix("Nuova")})
+                try rectify([0],expect:1)
+            case 2:
+                let old=try tree(raws[0])
+                try move(0,"Cartella1","Cartella1.")
+                try cycle("invalid")
+                XCTAssertEqual(try tree(raws[0]),old)
+                try fm.removeItem(at:sources[0].appendingPathComponent("Cartella1."))
+                try observe(0)
+            case 3:
+                try move(0,"Cartella1","Cartella1 ")
+                let old=try tree(raws[0])
+                try Data([1,4,9]).write(to:sources[0].appendingPathComponent("Cartella1 /a.jpg"))
+                try Data([2,5,8,7]).write(to:sources[0].appendingPathComponent("Cartella1 /c.dng"))
+                try fm.removeItem(at:sources[0].appendingPathComponent("Cartella1 /b.jpg"))
+                try put("Cartella1 /extra.jpg",under:sources[0])
+                try observe(0);try cycle("invalid-edits")
+                XCTAssertEqual(try tree(raws[0]),old)
+                try rectify([0],expect:1)
+            case 4:
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:sources[0].appendingPathComponent("Cartella1."))
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1./a.jpg"),to:sources[0].appendingPathComponent("Cartella1./a.jpg "))
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1./b.jpg"),to:sources[0].appendingPathComponent("Cartella1./b?.jpg"))
+                try observe(0);try rectify([0],expect:3)
+            case 5:
+                for n in 1...10 {
+                    try move(0,"Cartella1","Cartella1 ")
+                    if n%2==0 {try move(0,"Cartella1 ","Cartella1")}
+                    else {try rectify([0],expect:1)}
+                    try cycle("repeat-\(n)");try exact("repeat-\(n)")
+                }
+                return
+            case 7:
+                try move(0,"Cartella1","Cartella1.")
+                for leaf in leaves {try put("Cartella1-/"+leaf,under:sources[0])}
+                try observe(0)
+                let before=try tree(sources[0])
+                try rectify([0],expect:0)
+                XCTAssertEqual(try tree(sources[0]),before)
+                XCTAssertEqual(try names(0).count,1)
+                try cycle("collision-held")
+                XCTAssertTrue(try tree(raws[0]).keys.contains{$0.hasPrefix("Cartella1/")})
+                try move(0,"Cartella1.","Cartella1-manuale")
+            case 8:
+                try move(0,"Cartella1","NuovoNome")
+                for leaf in leaves {try put("Cartella1/"+leaf,under:sources[0])}
+                // Distinct payload at the reused name.
+                try Data("replacement".utf8).write(to:sources[0].appendingPathComponent("Cartella1/a.jpg"))
+                try observe(0)
+            case 10:
+                try move(0,"Cartella1","Cartella1 ")
+                try move(1,"Cartella1","Cartella1 ")
+                let retained=try tree(raws[1])
+                try rectify([0],expect:1)
+                try cycle("only-first-root-corrected")
+                XCTAssertEqual(try tree(raws[0]),try tree(sources[0]))
+                XCTAssertEqual(try tree(raws[1]),retained)
+                XCTAssertEqual(try names(0).count,0);XCTAssertEqual(try names(1).count,1)
+                try rectify([1],expect:1)
+            case 11:
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:sources[1].appendingPathComponent("Trasferita"))
+                try observeBoth()
+            case 12:
+                try move(0,"Cartella1","Cartella1.")
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1."),to:sources[1].appendingPathComponent("Trasferita."))
+                try observeBoth();try rectify([1],expect:1)
+            case 13:
+                try move(0,"Cartella1/a.jpg","Cartella2/a-nuova.jpg")
+                try move(0,"Cartella1/c.dng","Cartella3/c-nuova.dng")
+            case 14:
+                let tmp=baseSource.appendingPathComponent("swap-temporary")
+                try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:tmp)
+                try fm.moveItem(at:sources[1].appendingPathComponent("Cartella1"),to:sources[0].appendingPathComponent("Cartella1"))
+                try fm.moveItem(at:tmp,to:sources[1].appendingPathComponent("Cartella1"))
+                try observeBoth()
+            case 15,16:
+                try move(0,"Cartella1","Cartella1 ")
+                if scenario==16 {try rectify([0],expect:1)}
+                let pending=try j.pending()
+                inv=try LocalInventory(path:database);j=try ChangeJournal(path:database);log=try SyncActivityLog(path:database)
+                configure()
+                XCTAssertEqual(try j.pending(),pending)
+                if scenario==15 {XCTAssertEqual(try names(0).count,1);try rectify([0],expect:1)}
+            case 19:
+                let retained=try tree(raws[0])
+                let offline=baseSource.appendingPathComponent("offline")
+                try fm.moveItem(at:sources[0],to:offline)
+                XCTAssertThrowsError(try observe(0))
+                XCTAssertEqual(try tree(raws[0]),retained)
+                XCTAssertFalse(try j.pending().contains{$0.rootID==roots[0] && $0.kind == .delete})
+                try fm.moveItem(at:offline,to:sources[0])
+                try observeBoth()
+            case 20:
+                // Core cancellation only: no assertion that the GUI timer
+                // itself fired. Simulate the negative decision before any
+                // rename; all other compatible work must still complete.
+                try move(0,"Cartella1","Cartella1 ")
+                let retained=try tree(raws[0])
+                let proposed=try names(0)
+                XCTAssertEqual(proposed.count,1)
+                try put("independent.jpg",under:sources[1]);try observe(1)
+                try cycle("declined-rectification")
+                XCTAssertEqual(try tree(raws[0]),retained)
+                XCTAssertEqual(try names(0).count,1)
+                XCTAssertEqual(try Data(contentsOf:raws[1].appendingPathComponent("independent.jpg")),Data("independent.jpg".utf8))
+                try rectify([0],expect:1)
+            case 26:
+                // Combined day, with independent byte/path oracle after
+                // every phase; no intermediate archive audit.
+                for leaf in leaves {try put("Nuova/"+leaf,under:sources[0])}
+                try Data("edited".utf8).write(to:sources[1].appendingPathComponent("Cartella4/d.psd"))
+                try observeBoth();try cycle("day-add-edit");try exact("day-add-edit")
+                try move(0,"Cartella1","Cartella1 ")
+                try move(1,"Cartella2/a.jpg","Cartella2/a?.jpg")
+                try rectify([0],expect:1)
+                try move(1,"Cartella2/a?.jpg","Cartella2/a-manuale.jpg")
+                try cycle("day-rectify");try exact("day-rectify")
+                try fm.moveItem(at:sources[0].appendingPathComponent("Nuova"),to:sources[1].appendingPathComponent("Nuova"))
+                try fm.removeItem(at:sources[0].appendingPathComponent("Cartella5"))
+                try put("Cartella5/recreated.jpg",under:sources[0])
+                try observeBoth()
+                let queued=try j.pending()
+                inv=try LocalInventory(path:database);j=try ChangeJournal(path:database);log=try SyncActivityLog(path:database);configure()
+                XCTAssertEqual(try j.pending(),queued)
+            default: XCTFail("Unknown scenario \(scenario)")
+            }
+            try cycle("first-final");try exact("first-final")
+            try cycle("idle");try exact("idle")
+        }
+    }
+
+    func testV0198Checklist01Local()throws {try extendedChecklist(1,smb:false)}
+    func testV0198Checklist01SMB()throws {try extendedChecklist(1,smb:true)}
+    func testV0198Checklist02Local()throws {try extendedChecklist(2,smb:false)}
+    func testV0198Checklist02SMB()throws {try extendedChecklist(2,smb:true)}
+    func testV0198Checklist03Local()throws {try extendedChecklist(3,smb:false)}
+    func testV0198Checklist03SMB()throws {try extendedChecklist(3,smb:true)}
+    func testV0198Checklist04Local()throws {try extendedChecklist(4,smb:false)}
+    func testV0198Checklist04SMB()throws {try extendedChecklist(4,smb:true)}
+    func testV0198Checklist05Local()throws {try extendedChecklist(5,smb:false)}
+    func testV0198Checklist05SMB()throws {try extendedChecklist(5,smb:true)}
+    func testV0198Checklist07Local()throws {try extendedChecklist(7,smb:false)}
+    func testV0198Checklist07SMB()throws {try extendedChecklist(7,smb:true)}
+    func testV0198Checklist08Local()throws {try extendedChecklist(8,smb:false)}
+    func testV0198Checklist08SMB()throws {try extendedChecklist(8,smb:true)}
+    func testV0198Checklist10Local()throws {try extendedChecklist(10,smb:false)}
+    func testV0198Checklist10SMB()throws {try extendedChecklist(10,smb:true)}
+    func testV0198Checklist11Local()throws {try extendedChecklist(11,smb:false)}
+    func testV0198Checklist11SMB()throws {try extendedChecklist(11,smb:true)}
+    func testV0198Checklist12Local()throws {try extendedChecklist(12,smb:false)}
+    func testV0198Checklist12SMB()throws {try extendedChecklist(12,smb:true)}
+    func testV0198Checklist13Local()throws {try extendedChecklist(13,smb:false)}
+    func testV0198Checklist13SMB()throws {try extendedChecklist(13,smb:true)}
+    func testV0198Checklist14Local()throws {try extendedChecklist(14,smb:false)}
+    func testV0198Checklist14SMB()throws {try extendedChecklist(14,smb:true)}
+    func testV0198Checklist15Local()throws {try extendedChecklist(15,smb:false)}
+    func testV0198Checklist15SMB()throws {try extendedChecklist(15,smb:true)}
+    func testV0198Checklist16Local()throws {try extendedChecklist(16,smb:false)}
+    func testV0198Checklist16SMB()throws {try extendedChecklist(16,smb:true)}
+    func testV0198Checklist19Local()throws {try extendedChecklist(19,smb:false)}
+    func testV0198Checklist19SMB()throws {try extendedChecklist(19,smb:true)}
+    func testV0198Checklist20Local()throws {try extendedChecklist(20,smb:false)}
+    func testV0198Checklist20SMB()throws {try extendedChecklist(20,smb:true)}
+    func testV0198Checklist21Local()throws {try extendedChecklist(21,smb:false)}
+    func testV0198Checklist21SMB()throws {try extendedChecklist(21,smb:true)}
+    func testV0198Checklist22Local()throws {try extendedChecklist(22,smb:false)}
+    func testV0198Checklist22SMB()throws {try extendedChecklist(22,smb:true)}
+    func testV0198Checklist23Local()throws {try extendedChecklist(23,smb:false)}
+    func testV0198Checklist23SMB()throws {try extendedChecklist(23,smb:true)}
+    func testV0198Checklist24Local()throws {try extendedChecklist(24,smb:false)}
+    func testV0198Checklist24SMB()throws {try extendedChecklist(24,smb:true)}
+    func testV0198Checklist25Local()throws {try extendedChecklist(25,smb:false)}
+    func testV0198Checklist25SMB()throws {try extendedChecklist(25,smb:true)}
+    func testV0198Checklist26Local()throws {try extendedChecklist(26,smb:false)}
+    func testV0198Checklist26SMB()throws {try extendedChecklist(26,smb:true)}
+
     func testV0198UserInitialSMB()throws {try userTwoSourceScenario("initial",smb:true)}
     func testV0198UserBeforeFirstSMB()throws {try userTwoSourceScenario("before-first",smb:true)}
     func testV0198UserPublishedSMB()throws {try userTwoSourceScenario("published",smb:true)}
