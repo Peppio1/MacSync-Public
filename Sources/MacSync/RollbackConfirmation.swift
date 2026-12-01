@@ -8,7 +8,8 @@ enum RollbackConfirmation {
         let alert=NSAlert()
         alert.alertStyle = .warning
         alert.messageText="Confermi il ripristino di MacSync?"
-        let protectedText = (installed=="0.19.7" && previous=="0.19.6") ||
+        let protectedText = (installed=="0.19.8" && previous=="0.19.7") ||
+            (installed=="0.19.7" && previous=="0.19.6") ||
             (installed=="0.19.6" && previous=="0.19.5")
             ? "Le operazioni in coda e le protezioni già registrate verranno conservate. "
             : "Eventuali cancellazioni ancora protette saranno conservate nel backup e archiviate fuori dalla coda attiva: non verranno rieseguite automaticamente dalla versione precedente. "

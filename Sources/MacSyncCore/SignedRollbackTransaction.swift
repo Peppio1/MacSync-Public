@@ -212,7 +212,10 @@ public enum SignedRollbackTransaction {
         // their existing conservative projection and archive.
         // v0.19.7 adds no durable tables or columns; retain the complete
         // database for its pinned v0.19.6 predecessor as well.
-        if !((installed=="0.19.7" && package.version=="0.19.6") ||
+        // v0.19.8 also uses the existing durable schema. Preserve
+        // all queue rows, quarantine and guards for its pinned predecessor.
+        if !((installed=="0.19.8" && package.version=="0.19.7") ||
+             (installed=="0.19.7" && package.version=="0.19.6") ||
              (installed=="0.19.6" && package.version=="0.19.5")) {
             try preparePredecessorDatabase(database:current,allowProtectedDeletions:true)
         }
