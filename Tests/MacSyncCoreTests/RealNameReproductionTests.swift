@@ -269,9 +269,10 @@ final class RealNameReproductionTests: XCTestCase {
 
     // Exercise the same ordering as the app controller, without an archive
     // audit after the initial baseline. No destructive changes to real data.
+    @discardableResult
     private func ordinaryCycle(_ journal:ChangeJournal,_ map:MountedFolderMapping,
                                _ worker:MountedFolderCopyWorker,_ mirror:MirrorDeletionWorker?,
-                               _ label:String,additionalMappings:[MountedFolderMapping]=[])throws {
+                               _ label:String,additionalMappings:[MountedFolderMapping]=[])throws->Bool {
         let maps=[map]+additionalMappings
         let upper=try journal.queueSequence()
         let copied=try worker.runCycle(enabled:true,pageSize:100,throughID:upper)
@@ -294,7 +295,8 @@ final class RealNameReproductionTests: XCTestCase {
             print("V0197_CYCLE \(label) targeted=\(targeted) absent=\(absent) removed=\(deleted.removed) dirs=\(deleted.directories) deferred=\(deleted.deferred) final_reconciled=\(deleted.reconciledAbsences)")
         }
         let pending=try journal.pending(limit:1000)
-        print("V0197_PENDING \(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count)")
+        print("V0197_PENDING \(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count) interrupted=\(copied.interrupted)")
+        return copied.interrupted
     }
 
     private func publishedExcursion(smb:Bool,automatic:Bool)throws {
@@ -1337,13 +1339,14 @@ final class RealNameReproductionTests: XCTestCase {
                 return w
             }
             let consent=try MirrorAuthorization.capture(journal:j,mappings:maps)
-            func cycle(_ label:String)throws {
+            @discardableResult
+            func cycle(_ label:String)throws->Bool {
                 let w=try worker()
                 let mirror=try MirrorDeletionWorker(journal:j,manifest:RecoveryManifest(path:path),log:log,mappings:maps,
                     policy:MirrorDeletionPolicy(enabled:true,recoveryEnabled:false,retentionDays:nil),
                     authorization:consent,transferEngine:.rcloneDirect(helper))
                 mirror.operationAllowed={monitor.safetyGate.isReady}
-                try ordinaryCycle(j,maps[0],w,mirror,"photo-\(mode)-"+label,additionalMappings:[maps[1]])
+                let interrupted=try ordinaryCycle(j,maps[0],w,mirror,"photo-\(mode)-"+label,additionalMappings:[maps[1]])
                 let pending=try j.pending(limit:1000)
                 let active=try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception")
                 print("V0198_PHOTO mode=\(mode) phase=\(label) uploads=\(pending.filter{$0.kind == .upsert}.count) deletes=\(pending.filter{$0.kind == .delete}.count) guards=\(active)")
@@ -1351,6 +1354,7 @@ final class RealNameReproductionTests: XCTestCase {
                     print("V0198_PHOTO_JOB mode=\(mode) phase=\(label) root=\(job.rootID) kind=\(job.kind) path=\(job.relativePath.debugDescription)")
                 }
                 if !pending.isEmpty || active>0 {try dumpState(path,j,"photo-\(mode)-"+label)}
+                return interrupted
             }
             func verifyExact(_ label:String)throws {
                 for i in 0..<2 {
@@ -1361,7 +1365,22 @@ final class RealNameReproductionTests: XCTestCase {
                 XCTAssertTrue(try j.pending(limit:1000).isEmpty,"\(mode) \(label)")
                 XCTAssertEqual(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception"),0)
             }
-            try cycle("baseline");try verifyExact("baseline")
+            var interrupted=try cycle("baseline")
+            // A real monitor gate can briefly close during startup.
+            // Resume only a reported interrupted INITIAL copy, not a
+            // completed cycle that failed its oracle. No second QUICK.
+            let baselineDeadline=Date().addingTimeInterval(20)
+            var resumes=0
+            while interrupted && Date()<baselineDeadline && resumes<3 {
+                while !monitor.safetyGate.isReady && Date()<baselineDeadline {
+                    Thread.sleep(forTimeInterval:0.1)
+                }
+                guard monitor.safetyGate.isReady else {break}
+                resumes+=1
+                interrupted=try cycle("baseline-resume-\(resumes)")
+            }
+            print("V0198_BASELINE_RESUMES mode=\(mode) count=\(resumes) interrupted=\(interrupted)")
+            try verifyExact("baseline")
             let retained=try disk(raws[0])
             let independent=try disk(raws[1])
             guard retained == (try disk(sources[0])),independent == (try disk(sources[1])),
@@ -1465,6 +1484,25 @@ final class RealNameReproductionTests: XCTestCase {
                 XCTAssertTrue(try j.pending().contains{$0.rootID=="prova2" && $0.relativePath=="Foto1" && $0.kind == .delete})
                 try data.write(to:missing)
                 if let date=attrs[.modificationDate] {try fm.setAttributes([.modificationDate:date],ofItemAtPath:missing.path)}
+                // The raw server restoration may not yet be visible in
+                // the mounted namespace. Wait only for independent mount
+                // visibility, not for successful engine reconciliation.
+                if smb {
+                    let mounted=targets[1].appendingPathComponent(finalName+"/export.jpg")
+                    let deadline=Date().addingTimeInterval(35)
+                    let started=Date()
+                    var visible=false
+                    repeat {
+                        let names=try? fm.contentsOfDirectory(atPath:mounted.deletingLastPathComponent().path)
+                        if names?.contains(where:{$0.utf8.elementsEqual("export.jpg".utf8)})==true,
+                           (try? Data(contentsOf:mounted))==data {
+                            visible=true;break
+                        }
+                        Thread.sleep(forTimeInterval:0.25)
+                    } while Date()<deadline
+                    print("V0198_RESTORED_VISIBILITY seconds=\(Date().timeIntervalSince(started)) visible=\(visible)")
+                    XCTAssertTrue(visible,"External restoration must become visible through SMB")
+                }
                 // Keep the original assertion and expose raw vs mounted
                 // metadata; a server-side write need not invalidate macOS's
                 // SMB caches immediately.

@@ -725,6 +725,38 @@ public final class MirrorDeletionWorker {
         return Data(hash.finalize())
     }
 
+
+    /// A mounted SMB directory listing/stat can temporarily describe a
+    /// server-side file which no longer exists. Before granting an
+    /// exceptional publication proof, open the exact regular leaf, request
+    /// uncached data, and verify a bounded read and stable handle metadata.
+    /// No ordinary upload or full archive audit uses this check. This is
+    /// a liveness check, not a byte-for-byte content verification or a
+    /// guarantee against arbitrary concurrent server-side modifications.
+    private func verifyLiveSMBPublication(_ mapping:MountedFolderMapping,
+                                          rows:[TrackedItem])throws {
+        for row in rows {
+            guard !cancellation.isCancelled,operationAllowed() else {throw SeedVerificationError.cancelled}
+            if row.kind=="directory" {continue}
+            guard row.kind=="file",let expected=row.verificationFingerprint,
+                  expected.size>=0 else {throw SeedVerificationError.changedDuringRead}
+            let url=try mapping.fileURL(relativePath:row.relativePath,destination:true)
+            guard url.resolvingSymlinksInPath().path==url.path else {throw SeedVerificationError.changedDuringRead}
+            let fd=url.path.withCString{Darwin.open($0,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)}
+            guard fd>=0 else {throw SeedVerificationError.changedDuringRead}
+            defer {Darwin.close(fd)}
+            var info=stat()
+            guard fstat(fd,&info)==0,info.st_mode & mode_t(S_IFMT)==mode_t(S_IFREG),
+                  SeedFileFingerprint(fileStat:info)==expected,
+                  fcntl(fd,F_NOCACHE,1)==0 else {throw SeedVerificationError.changedDuringRead}
+            var byte:UInt8=0
+            let length=pread(fd,&byte,1,0)
+            guard length==(expected.size==0 ? 0:1),
+                  fstat(fd,&info)==0,SeedFileFingerprint(fileStat:info)==expected,
+                  try SeededArchiveVerifier.fingerprint(url)==expected else {throw SeedVerificationError.changedDuringRead}
+        }
+    }
+
     private func process(_ jobs: [QueuedChange], result: inout MirrorDeletionSummary,
                          availableRoots: inout Set<String>) throws {
         for job in jobs {
@@ -831,6 +863,15 @@ public final class MirrorDeletionWorker {
                                 verifiedBirthChangePaths.insert(path)
                                 try? log.record(level:.info,rootID:job.rootID,action:"birth_change_verified",
                                     relativePath:path,message:"Verifica eccezionale del nuovo percorso per contenuto")
+                            }
+                            if mapping.targetVolume.fileSystem.lowercased()=="smbfs" {
+                                do {try verifyLiveSMBPublication(mapping,rows:remote)}
+                                catch SeedVerificationError.cancelled {throw SeedVerificationError.cancelled}
+                                catch {
+                                    try? log.record(level:.warning,rootID:job.rootID,action:"smb_publication_probe_held",
+                                        relativePath:path,message:"Verifica apertura file SMB non conclusiva: protezioni conservate.")
+                                    continue
+                                }
                             }
                             ordinaryTargets[path]=remote
                         } catch SeedVerificationError.cancelled { throw SeedVerificationError.cancelled }
