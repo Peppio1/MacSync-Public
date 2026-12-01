@@ -1095,9 +1095,17 @@ final class SelectiveNameExceptionTests:XCTestCase {
             _=try inventory.reconcile(rootID:"photos",root:source,subtree:file,eventID:1)
             let old=try XCTUnwrap(try journal.pending().first{$0.relativePath=="new?.jpg"})
             XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(old.id);"),1)
+            // An in-place edit intentionally retains the proven pending job
+            // in v0.19.8. Exercise actual obsolescence, not a content edit.
+            let before=try XCTUnwrap(LocalScanner.scan(root:source,subtree:file,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            try FileManager.default.moveItem(at:file,to:source.deletingLastPathComponent().appendingPathComponent("obsolete-marker-retained-inode"))
             try Data([1,2]).write(to:file)
+            let after=try XCTUnwrap(LocalScanner.scan(root:source,subtree:file,collectSourceLineageIdentity:true).first?.sourceLineageIdentity)
+            XCTAssertNotEqual(before,after)
             _=try inventory.reconcile(rootID:"photos",root:source,subtree:file,eventID:2)
-            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id=\(old.id);"),0)
+            let new=try XCTUnwrap(try journal.pending().first{$0.relativePath=="new?.jpg"})
+            XCTAssertNotEqual(new.id,old.id)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id IN (\(old.id),\(new.id));"),0)
             XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='new?.jpg';"),1)
             XCTAssertGreaterThan(try scalar(path,"SELECT COUNT(*) FROM selective_name_guard WHERE path='new?.jpg';"),0)
         }
