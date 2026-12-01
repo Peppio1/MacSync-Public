@@ -735,14 +735,18 @@ public final class MirrorDeletionWorker {
     /// guarantee against arbitrary concurrent server-side modifications.
     static func verifyLiveSMBPublication(_ mapping:MountedFolderMapping,
                                           rows:[TrackedItem],shouldContinue:()->Bool)throws {
-        for row in rows {
+        // SMB may reuse a deferred ordinary read handle even after another
+        // client (or the backing filesystem) has unlinked the pathname.
+        // F_NOCACHE alone did not catch that in the warm-cache fixture.
+        // Apple smbfs uses distinct deny modes for O_SHLOCK and O_EXLOCK;
+        // deferred handle reuse requires matching access/deny mode.
+        // Require BOTH sequential, read-only opens, not just another open
+        // of the same kind. A conflicting lock or unsupported mode is
+        // uncertainty, never authority to release an old safety copy.
+        // This is a mounted-client probe, not an independent SMB session.
+        func probe(_ url:URL,expected:SeedFileFingerprint,lock:Int32)throws {
             guard shouldContinue() else {throw SeedVerificationError.cancelled}
-            if row.kind=="directory" {continue}
-            guard row.kind=="file",let expected=row.verificationFingerprint,
-                  expected.size>=0 else {throw SeedVerificationError.changedDuringRead}
-            let url=try mapping.fileURL(relativePath:row.relativePath,destination:true)
-            guard url.resolvingSymlinksInPath().path==url.path else {throw SeedVerificationError.changedDuringRead}
-            let fd=url.path.withCString{Darwin.open($0,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)}
+            let fd=url.path.withCString{Darwin.open($0,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | lock)}
             guard fd>=0 else {throw SeedVerificationError.changedDuringRead}
             defer {Darwin.close(fd)}
             var info=stat()
@@ -754,6 +758,16 @@ public final class MirrorDeletionWorker {
             guard length==(expected.size==0 ? 0:1),
                   fstat(fd,&info)==0,SeedFileFingerprint(fileStat:info)==expected,
                   try SeededArchiveVerifier.fingerprint(url)==expected else {throw SeedVerificationError.changedDuringRead}
+        }
+        for row in rows {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            if row.kind=="directory" {continue}
+            guard row.kind=="file",let expected=row.verificationFingerprint,
+                  expected.size>=0 else {throw SeedVerificationError.changedDuringRead}
+            let url=try mapping.fileURL(relativePath:row.relativePath,destination:true)
+            guard url.resolvingSymlinksInPath().path==url.path else {throw SeedVerificationError.changedDuringRead}
+            try probe(url,expected:expected,lock:O_SHLOCK)
+            try probe(url,expected:expected,lock:O_EXLOCK)
         }
     }
 

@@ -1069,19 +1069,19 @@ final class RealNameReproductionTests: XCTestCase {
                 try cycle("collision-held")
                 XCTAssertTrue(try tree(raws[0]).keys.contains{$0.hasPrefix("Cartella1/")})
                 try move(0,"Cartella1.","Cartella1-manuale")
-            case 8, 28, 39:
+            case 8, 28, 39, 40:
                 try move(0,"Cartella1","NuovoNome")
                 for leaf in leaves {try put("Cartella1/"+leaf,under:sources[0])}
                 // Distinct payload at the reused name.
                 try Data("replacement".utf8).write(to:sources[0].appendingPathComponent("Cartella1/a.jpg"))
                 try observe(0)
-                if scenario==28 || scenario==39 {
+                if scenario==28 || scenario==39 || scenario==40 {
                     let before=try tree(raws[0]).filter{$0.key.hasPrefix("Cartella1/")}
                     let copy=try worker()
                     _=try copy.runOnce(enabled:true,maxJobs:5)
                     let missing=raws[0].appendingPathComponent("NuovoNome/a.jpg")
                     XCTAssertTrue(fm.fileExists(atPath:missing.path))
-                    if scenario==39 {
+                    if scenario==39 || scenario==40 {
                         // Warm the mounted listing and file metadata before
                         // an independent server-side unlink. The old copy
                         // must not be overwritten using stale SMB metadata.
@@ -1090,6 +1090,15 @@ final class RealNameReproductionTests: XCTestCase {
                         XCTAssertTrue(names.contains("a.jpg"))
                         XCTAssertEqual(try Data(contentsOf:mounted),try Data(contentsOf:missing))
                         _=try SeededArchiveVerifier.fingerprint(mounted)
+                        if scenario==40 && smb {
+                            // Warm BOTH proposed deny modes, not only the
+                            // ordinary read handle. A later probe must not
+                            // reuse a stale handle as fresh pathname proof.
+                            let rows=try LocalScanner.scan(root:targets[0],subtree:mounted,
+                                excludeManaged:true,preferPOSIXMetadata:true)
+                            XCTAssertEqual(rows.count,1)
+                            try MirrorDeletionWorker.verifyLiveSMBPublication(maps[0],rows:rows,shouldContinue:{true})
+                        }
                     }
                     try fm.removeItem(at:missing)
                     let refused=try j.reconcileReusedOriginalsAfterCopy(mappings:maps,throughID:j.queueSequence(),shouldContinue:{true})
@@ -1231,6 +1240,8 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist05SMB()throws {try extendedChecklist(5,smb:true)}
     func testV0198Checklist07Local()throws {try extendedChecklist(7,smb:false)}
     func testV0198Checklist07SMB()throws {try extendedChecklist(7,smb:true)}
+    func testV0198Checklist40Local()throws {try extendedChecklist(40,smb:false)}
+    func testV0198Checklist40SMB()throws {try extendedChecklist(40,smb:true)}
     func testV0198Checklist39Local()throws {try extendedChecklist(39,smb:false)}
     func testV0198Checklist39SMB()throws {try extendedChecklist(39,smb:true)}
     func testV0198Checklist28Local()throws {try extendedChecklist(28,smb:false)}
