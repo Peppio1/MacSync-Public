@@ -2544,7 +2544,12 @@ public final class ChangeJournal {
                     guard let src=try paths(map.source,candidate,native:true),
                           let dst=try paths(map.target,candidate,native:nativeTarget) else {continue}
                     sourceCount=try stageRectifiedSubtree(root:map.source,subtree:src,side:0,shouldContinue:shouldContinue)
-                    targetCount=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue)
+                    targetCount=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue,
+                        validateRow:{ row in
+                            if map.targetVolume.fileSystem.lowercased()=="smbfs" {
+                                try MirrorDeletionWorker.verifyLiveSMBPublication(map,rows:[row],shouldContinue:shouldContinue)
+                            }
+                        })
                     guard sourceCount>0,sourceCount==targetCount,
                           try paths(map.source,candidate,native:true) != nil,
                           try paths(map.target,candidate,native:nativeTarget) != nil,
@@ -2653,7 +2658,12 @@ public final class ChangeJournal {
                     guard let src=try exactSubtree(map.source,candidate.new),
                           let dst=try exactSubtree(map.target,candidate.new) else {continue}
                     count=try stageRectifiedSubtree(root:map.source,subtree:src,side:0,shouldContinue:shouldContinue)
-                    let remote=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue)
+                    let remote=try stageRectifiedSubtree(root:map.target,subtree:dst,side:1,shouldContinue:shouldContinue,
+                        validateRow:{ row in
+                            if map.targetVolume.fileSystem.lowercased()=="smbfs" {
+                                try MirrorDeletionWorker.verifyLiveSMBPublication(map,rows:[row],shouldContinue:shouldContinue)
+                            }
+                        })
                     guard count>0,count==remote,
                           try exactSubtree(map.source,candidate.new) != nil,
                           try exactSubtree(map.target,candidate.new) != nil,

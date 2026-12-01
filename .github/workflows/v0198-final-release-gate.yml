@@ -1,0 +1,136 @@
+name: MacSync v0.19.8 final regression and 1000-item release gate
+on:
+  push:
+    branches: [probe-v0198-final-release-gate]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 65
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: 1-6 Functional and compound renames
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(01|02|03|04|05)Local|ChecklistCompletionTests/testRenameDuringTransferPreservesOldCopyUntilNewCopy|SelectiveNameExceptionTests/testInterruptedCorrectedPublicationKeepsOldCopyUntilRecovery'
+      - name: 7-10 Collisions and reused names
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(07|08|10)Local|ChecklistCompletionTests/testCaseOnlyDataSafetyLocal|NameRectificationTests/testV019ManyToOneCollisionLeavesBothOriginals'
+      - name: 11-14 Cross-source moves
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(11|12|13|14)Local'
+      - name: 15-20 Interruptions and recovery
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(15|16|19|20)Local|SelectiveNameExceptionTests/testPersistedSelectiveModeWithNativeFSEventsAndRestart|SelectiveNameExceptionTests/testMonitorStopsAndRestartsAfterOfflineCorrection|MountedCopyResilienceTests/testInterruptedStagingPreservesOldFileAndReopensQueue|NameRectificationTests/testV0192LocalPlanCanResumeAfterCancellationWithoutTouchingDestination|IntegratedWorkflowValidationTests/testTwoMappingsOfflineChangesVerifiedRestoreReconnectAndDeepAudit'
+      - name: 21-25 Seeded archives and reset
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(21|22|23|24|25)Local|FactoryResetTests|SeededArchiveVerifierTests/testSameSizeAndSameTimeWithDifferentContentsIsNeverAccepted'
+      - name: Combined day and actual FSEvents
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(26)Local|RealNameReproductionTests/testV0198UserCombinedLocal|V0196FinalValidationTests/testRealFSEventsFileAndFolderRectificationLocal'
+      - name: A7-A8 unit and negative regressions
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testV0198.*|SelectiveNameExceptionTests/testProvenNewInvalidJobsRetireWithoutInventingDeletes|SelectiveNameExceptionTests/testRestorationComparisonPreservesChangedRemovedAndAddedFiles|SelectiveNameExceptionTests/testNewInvalidAndRollbackRetainEvidenceWithoutAssumingRemoteAbsence|SelectiveNameExceptionTests/testReusedOriginalCannotOverwriteRetainedServerCopy|SelectiveNameExceptionTests/testActualDeletionNeedsCompleteCurrentScanAndNoMovedDescendants|RealNameReproductionTests/testV0198Checklist(28|29|35|36|37|38|39)Local'
+      - name: Actual photo workflow and repeated names
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198PhotoWorkflow.*Local|RealNameReproductionTests/testV0198(Repeated.*|CompatibleRenameAfterInitialCorrection|UserInitial|UserBeforeFirst|UserPublished)Local'
+  smb-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 65
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: 1-6 Functional and compound renames
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(01|02|03|04|05)SMB'
+      - name: 7-10 Collisions and reused names
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(07|08|10)SMB|ChecklistCompletionTests/testCaseOnlyDataSafetySMB'
+      - name: 11-14 Cross-source moves
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(11|12|13|14)SMB'
+      - name: 15-20 Interruptions and recovery
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(15|16|19|20)SMB|ChecklistCompletionTests/testSMBReadOnlyDirectoryPreservesOldFileAndRetries'
+      - name: 21-25 Seeded archives and reset
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(21|22|23|24|25)SMB|V0196FinalValidationTests/testLegacyLiteralSMBProtected'
+      - name: Combined day and actual FSEvents
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(26)SMB|RealNameReproductionTests/testV0198UserCombinedSMB'
+      - name: A7-A8 negative and warm-cache overwrite regression
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(28|29|35|36|37|38|39)SMB'
+      - name: Actual photo workflow and repeated names
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198PhotoWorkflow.*SMB|RealNameReproductionTests/testV0198(Repeated.*|CompatibleRenameAfterInitialCorrection|UserInitial|UserBeforeFirst|UserPublished)SMB'
+      - name: Actual same-share dismount and remount
+        if: always()
+        env:
+          MACSYNC_SELECTIVE_REMOUNT: '1'
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter SelectiveNameExceptionRemountTests
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
+  benchmark:
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Published baseline and identical candidate test source
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/macsync-baseline" v0.19.7
+          cp Tests/MacSyncCoreTests/V0196FinalValidationTests.swift "$RUNNER_TEMP/macsync-baseline/Tests/MacSyncCoreTests/"
+          echo "V0198_BENCH_VERSION=0.19.7"
+          MACSYNC_V0198_BENCH_BASELINE=1 swift test --package-path "$RUNNER_TEMP/macsync-baseline" --cache-path "$RUNNER_TEMP/macsync-baseline-cache" -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testV0198BenchmarkRepeated1000Local
+      - name: Candidate same-runner benchmark
+        if: always()
+        run: |
+          echo "V0198_BENCH_VERSION=0.19.8-candidate"
+          swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter V0196FinalValidationTests/testV0198BenchmarkRepeated1000Local
+
+  core-regression:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Core inventory, queue, monitoring, transfer and mirror regressions
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'LocalInventoryTests|ChangeJournalTests|QueueCompletionLedgerTests|FSEventsWatcherTests|MountedFolderCopyTests|MountedCopyResilienceTests|MirrorDeletionTests|TransferHardeningTests|OperationalSafetyTests|AutomaticCopyReadinessTests|AutomaticCopyRecoveryScenarioTests|DestinationAvailabilityTests|NameRectificationTests|IncompatibleNamesTests|SeededArchiveVerifierTests|ArchiveAuditAndHistoryTests|SelectiveNameExceptionTests'
+      - name: Update policy, rollback, recovery and reset tests (no package)
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'SoftwareUpdateTests|SignedUpdatePolicyTests|ApplicationRollbackTests|UpdateRecoveryIntegrationTests|SignedRollbackIntegrationTests|FactoryResetTests|CompactionRecoveryTests|CompactionCompatibilityTests'

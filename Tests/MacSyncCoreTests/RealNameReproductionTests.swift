@@ -1069,18 +1069,28 @@ final class RealNameReproductionTests: XCTestCase {
                 try cycle("collision-held")
                 XCTAssertTrue(try tree(raws[0]).keys.contains{$0.hasPrefix("Cartella1/")})
                 try move(0,"Cartella1.","Cartella1-manuale")
-            case 8, 28:
+            case 8, 28, 39:
                 try move(0,"Cartella1","NuovoNome")
                 for leaf in leaves {try put("Cartella1/"+leaf,under:sources[0])}
                 // Distinct payload at the reused name.
                 try Data("replacement".utf8).write(to:sources[0].appendingPathComponent("Cartella1/a.jpg"))
                 try observe(0)
-                if scenario==28 {
+                if scenario==28 || scenario==39 {
                     let before=try tree(raws[0]).filter{$0.key.hasPrefix("Cartella1/")}
                     let copy=try worker()
                     _=try copy.runOnce(enabled:true,maxJobs:5)
                     let missing=raws[0].appendingPathComponent("NuovoNome/a.jpg")
                     XCTAssertTrue(fm.fileExists(atPath:missing.path))
+                    if scenario==39 {
+                        // Warm the mounted listing and file metadata before
+                        // an independent server-side unlink. The old copy
+                        // must not be overwritten using stale SMB metadata.
+                        let mounted=targets[0].appendingPathComponent("NuovoNome/a.jpg")
+                        let names=try fm.contentsOfDirectory(atPath:mounted.deletingLastPathComponent().path)
+                        XCTAssertTrue(names.contains("a.jpg"))
+                        XCTAssertEqual(try Data(contentsOf:mounted),try Data(contentsOf:missing))
+                        _=try SeededArchiveVerifier.fingerprint(mounted)
+                    }
                     try fm.removeItem(at:missing)
                     let refused=try j.reconcileReusedOriginalsAfterCopy(mappings:maps,throughID:j.queueSequence(),shouldContinue:{true})
                     XCTAssertTrue(refused.isEmpty,"Missing new copy must keep the original veto")
@@ -1221,6 +1231,8 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist05SMB()throws {try extendedChecklist(5,smb:true)}
     func testV0198Checklist07Local()throws {try extendedChecklist(7,smb:false)}
     func testV0198Checklist07SMB()throws {try extendedChecklist(7,smb:true)}
+    func testV0198Checklist39Local()throws {try extendedChecklist(39,smb:false)}
+    func testV0198Checklist39SMB()throws {try extendedChecklist(39,smb:true)}
     func testV0198Checklist28Local()throws {try extendedChecklist(28,smb:false)}
     func testV0198Checklist28SMB()throws {try extendedChecklist(28,smb:true)}
     func testV0198Checklist08Local()throws {try extendedChecklist(8,smb:false)}
