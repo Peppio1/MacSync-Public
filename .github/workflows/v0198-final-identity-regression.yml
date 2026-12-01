@@ -1,0 +1,74 @@
+name: MacSync v0.19.8 final identity and core regression
+on:
+  push:
+    branches: [probe-v0198-final-identity-regression]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core-regression:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Core inventory, queue, monitoring, transfer and mirror regressions
+        run: |
+          set -euo pipefail
+          filter='LocalInventoryTests|ChangeJournalTests|QueueCompletionLedgerTests|FSEventsWatcherTests|MountedFolderCopyTests|MountedCopyResilienceTests|MirrorDeletionTests|TransferHardeningTests|OperationalSafetyTests|AutomaticCopyReadinessTests|AutomaticCopyRecoveryScenarioTests|DestinationAvailabilityTests|NameRectificationTests|IncompatibleNamesTests|SeededArchiveVerifierTests|ArchiveAuditAndHistoryTests|SelectiveNameExceptionTests'
+          run_tests() {
+            local cache scratch log status
+            cache="$(mktemp -d "$RUNNER_TEMP/macsync-core-cache.XXXXXX")"
+            scratch="$(mktemp -d "$RUNNER_TEMP/macsync-core-build.XXXXXX")"
+            log="$RUNNER_TEMP/macsync-core-$1.log"
+            set +e
+            swift test --cache-path "$cache" --scratch-path "$scratch" -Xswiftc -warnings-as-errors --filter "$filter" 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then return 0; fi
+            if grep -F 'failed downloading' "$log" | grep -F 'Sparkle-for-Swift-Package-Manager.zip' | grep -Fq 'already exists in file system'; then
+              echo "V0198_SPM_ARTIFACT_COLLISION attempt=$1"
+              return 42
+            fi
+            return "$status"
+          }
+          status=0
+          run_tests first || status=$?
+          if [ "$status" -eq 42 ]; then
+            run_tests retry
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+      - name: Update policy, rollback, recovery and reset tests (no package)
+        if: always()
+        run: |
+          set -euo pipefail
+          filter='SoftwareUpdateTests|SignedUpdatePolicyTests|ApplicationRollbackTests|UpdateRecoveryIntegrationTests|SignedRollbackIntegrationTests|FactoryResetTests|CompactionRecoveryTests|CompactionCompatibilityTests'
+          run_tests() {
+            local cache scratch log status
+            cache="$(mktemp -d "$RUNNER_TEMP/macsync-core-cache.XXXXXX")"
+            scratch="$(mktemp -d "$RUNNER_TEMP/macsync-core-build.XXXXXX")"
+            log="$RUNNER_TEMP/macsync-core-$1.log"
+            set +e
+            swift test --cache-path "$cache" --scratch-path "$scratch" -Xswiftc -warnings-as-errors --filter "$filter" 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then return 0; fi
+            if grep -F 'failed downloading' "$log" | grep -F 'Sparkle-for-Swift-Package-Manager.zip' | grep -Fq 'already exists in file system'; then
+              echo "V0198_SPM_ARTIFACT_COLLISION attempt=$1"
+              return 42
+            fi
+            return "$status"
+          }
+          status=0
+          run_tests first || status=$?
+          if [ "$status" -eq 42 ]; then
+            run_tests retry
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi

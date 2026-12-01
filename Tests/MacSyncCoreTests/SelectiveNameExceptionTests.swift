@@ -1088,7 +1088,7 @@ final class SelectiveNameExceptionTests:XCTestCase {
     }
 
     func testObsoleteInvalidJobMarkerIsRemovedWithoutDroppingGuard()throws {
-        try lab { source,_,path,inventory,journal in
+        try lab { source,target,path,inventory,journal in
             let file=source.appendingPathComponent("new?.jpg")
             Thread.sleep(forTimeInterval:0.03)
             try Data([1]).write(to:file)
@@ -1106,8 +1106,45 @@ final class SelectiveNameExceptionTests:XCTestCase {
             let new=try XCTUnwrap(try journal.pending().first{$0.relativePath=="new?.jpg"})
             XCTAssertNotEqual(new.id,old.id)
             XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE job_id IN (\(old.id),\(new.id));"),0)
-            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='new?.jpg';"),1)
-            XCTAssertGreaterThan(try scalar(path,"SELECT COUNT(*) FROM selective_name_guard WHERE path='new?.jpg';"),0)
+            // The old identity is missing; the replacement is a distinct
+            // incompatible identity. Both vetoes are intentional. Check
+            // actual owner/state/identity rather than an old row count.
+            let beforeHex=try SourceNameLineageStore.identityBytes(before).map{String(format:"%02X",$0)}.joined()
+            let afterHex=try SourceNameLineageStore.identityBytes(after).map{String(format:"%02X",$0)}.joined()
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='new?.jpg';"),2)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception e JOIN selective_name_guard g ON g.exception_id=e.id AND g.root_id=e.root_id WHERE e.root_id='photos' AND e.original_path='new?.jpg' AND e.kind='file' AND e.state='missing' AND e.current_path IS NULL AND hex(e.identity)='\(beforeHex)' AND g.path='new?.jpg';"),1)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception e JOIN selective_name_guard g ON g.exception_id=e.id AND g.root_id=e.root_id JOIN file_inventory f ON f.root_id=e.root_id AND f.relative_path=e.current_path AND f.lineage_observed_identity=e.identity WHERE e.root_id='photos' AND e.original_path='new?.jpg' AND e.kind='file' AND e.state='incompatible' AND e.current_path='new?.jpg' AND hex(e.identity)='\(afterHex)' AND g.path='new?.jpg';"),1)
+
+            // An unproven literal target could already exist independently.
+            // Do not turn a replacement's vanished invalid name into
+            // authority to remove that target. The compatible copy and
+            // unrelated work must still complete in an ordinary cycle.
+            let legacy=target.appendingPathComponent("new?.jpg")
+            let legacyBytes=Data([99,98,97])
+            try legacyBytes.write(to:legacy)
+            let fixed=source.appendingPathComponent("new-.jpg")
+            try FileManager.default.moveItem(at:file,to:fixed)
+            let unrelated=source.appendingPathComponent("unrelated.jpg")
+            try Data([7,8,9]).write(to:unrelated)
+            _=try inventory.reconcile(rootID:"photos",root:source,eventID:3)
+            let map=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+            let log=try SyncActivityLog(path:path)
+            let worker=try MountedFolderCopyWorker(journal:journal,log:log,mappings:[map],minimumStableAge:0)
+            let copied=try worker.runCycle(enabled:true)
+            XCTAssertEqual(copied.failed,0)
+            XCTAssertFalse(copied.interrupted)
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("new-.jpg")),Data([1,2]))
+            XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("unrelated.jpg")),Data([7,8,9]))
+            XCTAssertTrue(try journal.pendingUploads(limit:1).isEmpty)
+            let upper=try journal.queueSequence()
+            _=try journal.reconcileRectifiedNamesAfterCopy(mappings:[map],throughID:upper)
+            let deletion=try XCTUnwrap(try journal.pending().first{$0.relativePath=="new?.jpg" && $0.kind == .delete})
+            XCTAssertFalse(try journal.deletionIsCurrent(id:deletion.id,rootID:deletion.rootID,relativePath:deletion.relativePath))
+            XCTAssertFalse(try journal.acknowledgeDeletion(id:deletion.id,rootID:deletion.rootID,relativePath:deletion.relativePath))
+            XCTAssertEqual(try Data(contentsOf:legacy),legacyBytes)
+            // Only the ambiguous literal deletion may remain pending.
+            // No valid-path work can be starved by that protection.
+            XCTAssertTrue(try journal.pending().allSatisfy{$0.relativePath=="new?.jpg" && $0.kind == .delete})
         }
     }
 
