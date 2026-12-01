@@ -995,16 +995,38 @@ final class RealNameReproductionTests: XCTestCase {
                 XCTAssertEqual(try tree(raws[0]),old)
                 try fm.removeItem(at:sources[0].appendingPathComponent("Cartella1."))
                 try observe(0)
-            case 3:
+            case 3,36,37:
                 try move(0,"Cartella1","Cartella1 ")
                 let old=try tree(raws[0])
                 try Data([1,4,9]).write(to:sources[0].appendingPathComponent("Cartella1 /a.jpg"))
                 try Data([2,5,8,7]).write(to:sources[0].appendingPathComponent("Cartella1 /c.dng"))
-                try fm.removeItem(at:sources[0].appendingPathComponent("Cartella1 /b.jpg"))
+                if scenario==36 {
+                    try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1 /b.jpg"),
+                        to:sources[1].appendingPathComponent("moved-b.jpg"))
+                } else {
+                    try fm.removeItem(at:sources[0].appendingPathComponent("Cartella1 /b.jpg"))
+                }
                 try put("Cartella1 /extra.jpg",under:sources[0])
-                try observe(0);try cycle("invalid-edits")
+                if scenario==36 {try observeBoth()} else {try observe(0)}
+                try cycle("invalid-edits")
                 XCTAssertEqual(try tree(raws[0]),old)
                 try rectify([0],expect:1)
+                if scenario==36 || scenario==37 {
+                    if scenario==37 {
+                        let copy=try worker().runCycle(enabled:true)
+                        XCTAssertEqual(copy.failed,0)
+                        XCTAssertTrue(try j.pendingUploads(limit:1).isEmpty)
+                        try fm.removeItem(at:raws[0].appendingPathComponent("Cartella1/extra.jpg"))
+                    }
+                    try cycle("returned-membership-held")
+                    XCTAssertEqual(try Data(contentsOf:raws[0].appendingPathComponent("Cartella1/b.jpg")),old["Cartella1/b.jpg"])
+                    XCTAssertTrue(try j.pending().contains{$0.rootID==roots[0] && $0.relativePath=="Cartella1/b.jpg" && $0.kind == .delete})
+                    XCTAssertGreaterThan(try scalarForReproduction(database,"SELECT COUNT(*) FROM selective_name_exception WHERE root_id='prova1' AND original_path='Cartella1'"),0)
+                    if scenario==36 {
+                        XCTAssertEqual(try Data(contentsOf:raws[1].appendingPathComponent("moved-b.jpg")),old["Cartella1/b.jpg"])
+                    }
+                    return
+                }
             case 4,35:
                 let old=try tree(raws[0]).filter{$0.key=="Cartella1/" || $0.key.hasPrefix("Cartella1/")}
                 try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:sources[0].appendingPathComponent("Cartella1."))
@@ -1170,6 +1192,10 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist01SMB()throws {try extendedChecklist(1,smb:true)}
     func testV0198Checklist02Local()throws {try extendedChecklist(2,smb:false)}
     func testV0198Checklist02SMB()throws {try extendedChecklist(2,smb:true)}
+    func testV0198Checklist36Local()throws {try extendedChecklist(36,smb:false)}
+    func testV0198Checklist36SMB()throws {try extendedChecklist(36,smb:true)}
+    func testV0198Checklist37Local()throws {try extendedChecklist(37,smb:false)}
+    func testV0198Checklist37SMB()throws {try extendedChecklist(37,smb:true)}
     func testV0198Checklist03Local()throws {try extendedChecklist(3,smb:false)}
     func testV0198Checklist03SMB()throws {try extendedChecklist(3,smb:true)}
     func testV0198Checklist35Local()throws {try extendedChecklist(35,smb:false)}
@@ -1439,6 +1465,16 @@ final class RealNameReproductionTests: XCTestCase {
                 XCTAssertTrue(try j.pending().contains{$0.rootID=="prova2" && $0.relativePath=="Foto1" && $0.kind == .delete})
                 try data.write(to:missing)
                 if let date=attrs[.modificationDate] {try fm.setAttributes([.modificationDate:date],ofItemAtPath:missing.path)}
+                // Keep the original assertion and expose raw vs mounted
+                // metadata; a server-side write need not invalidate macOS's
+                // SMB caches immediately.
+                for (side,url) in [("source",sources[1].appendingPathComponent(finalName+"/export.jpg")),
+                    ("raw",missing),("mounted",targets[1].appendingPathComponent(finalName+"/export.jpg"))] {
+                    do {
+                        let fp=try SeededArchiveVerifier.fingerprint(url)
+                        print("V0198_RESTORED_LEAF side=\(side) size=\(fp.size) modified=\(fp.modifiedAt)")
+                    } catch {print("V0198_RESTORED_LEAF side=\(side) error=\(error)")}
+                }
             }
             try cycle("first-final")
             let actual=try disk(raws[1].appendingPathComponent(finalName))

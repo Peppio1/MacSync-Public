@@ -2318,6 +2318,10 @@ public final class ChangeJournal {
                         verifiedTarget:verifiedTarget,throughID:snapshot.sequence,shouldContinue:shouldContinue)
                 }
                 if let verifiedTarget,!ordinaryTargets.isEmpty {
+                    if try mirrorBlockReason()==nil {
+                        try SelectiveNameExceptionStore.resolveReturnedMembership(connection,root:rootID,sourceRows:rows,
+                            targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,throughID:snapshot.sequence,shouldContinue:shouldContinue)
+                    }
                     try SelectiveNameExceptionStore.resolveOrdinaryMoves(connection,root:rootID,sourceRows:rows,
                         targetRows:ordinaryTargets,verifiedTarget:verifiedTarget,
                         verifiedBirthChangePaths:verifiedBirthChangePaths,shouldContinue:shouldContinue)

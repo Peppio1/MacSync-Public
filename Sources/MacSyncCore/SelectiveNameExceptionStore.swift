@@ -1388,6 +1388,268 @@ enum SelectiveNameExceptionStore {
         }
     }
 
+
+    /// A compatible directory returned from an invalid excursion, but a
+    /// captured file was genuinely removed during the excursion. Resolve
+    /// only this group of literal receipts after the existing mirror scan
+    /// and exact targeted destination comparison. Never acknowledge a
+    /// DELETE or perform a filesystem mutation here.
+    static func resolveReturnedMembership(_ db:OpaquePointer,root:String,sourceRows:[TrackedItem],
+        targetRows:[String:[TrackedItem]],verifiedTarget:String,throughID:Int64,
+        shouldContinue:()->Bool)throws {
+        guard try installed(db),try restorationInstalled(db),sqlite3_get_autocommit(db)==0,
+              !targetRows.isEmpty,try !rootUncertain(db,root:root) else {return}
+        let candidates=try prepare(db,"""
+            SELECT e.id,e.original_path,g.path,e.observed_sequence
+            FROM selective_name_exception e
+            JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
+            JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target' AND t.stamp=e.target_binding
+            JOIN file_inventory f ON f.root_id=e.root_id AND f.relative_path=e.original_path
+                AND f.kind='directory' AND f.lineage_observed_identity=e.identity
+            JOIN selective_name_guard g ON g.exception_id=e.id AND g.path<>e.original_path
+            JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=g.path AND r.identity=e.identity
+            JOIN selective_smb_quarantine h ON h.root_id=e.root_id AND h.path=g.path
+            WHERE e.root_id=?1 AND t.stamp=?2 AND e.kind='directory'
+              AND e.state='returned' AND e.current_path=e.original_path
+              AND e.observed_sequence IS NOT NULL AND e.observed_sequence<?3
+              AND EXISTS(SELECT 1 FROM selective_name_guard x WHERE x.exception_id=e.id AND x.path=e.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard x WHERE x.exception_id=e.id
+                 AND x.path<>e.original_path AND x.path<>g.path)
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold x WHERE x.exception_id=e.id)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_exception x WHERE x.root_id=e.root_id AND x.id<>e.id AND x.identity=e.identity)
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.completed=0 AND c.kind='upsert')
+              AND EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0 AND c.kind='delete'
+                 AND instr(c.relative_path,e.original_path||'/')=1)
+            ORDER BY e.id LIMIT 32;
+            """)
+        defer {sqlite3_finalize(candidates)}
+        try bind(root,1,candidates,db);try bind(verifiedTarget,2,candidates,db)
+        guard sqlite3_bind_int64(candidates,3,throughID)==SQLITE_OK else {throw fail(db)}
+        var entries:[(Int64,String,String,Int64)]=[]
+        var rc=sqlite3_step(candidates)
+        while rc==SQLITE_ROW {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            let path=try string(candidates,1),literal=try string(candidates,2)
+            if WindowsPathSafety.validRelativePath(path),!WindowsPathSafety.validRelativePath(literal),
+               exact((path as NSString).deletingLastPathComponent,(literal as NSString).deletingLastPathComponent),
+               NameRectification.proposedName((literal as NSString).lastPathComponent).map({exact($0,(path as NSString).lastPathComponent)})==true,
+               targetRows[path] != nil {
+                entries.append((sqlite3_column_int64(candidates,0),path,literal,sqlite3_column_int64(candidates,3)))
+            }
+            rc=sqlite3_step(candidates)
+        }
+        guard rc==SQLITE_DONE else {throw fail(db)}
+        guard !entries.isEmpty else {return}
+        var live:[Data:TrackedItem]=[:],foldCounts:[String:Int]=[:],inodeCounts:[Data:Int]=[:]
+        func inode(_ row:TrackedItem)->Data? {
+            guard let f=row.verificationFingerprint else {return nil}
+            var key=Data(capacity:16)
+            for value in [f.device,f.inode] {
+                var word=value.bigEndian
+                withUnsafeBytes(of:&word){key.append(contentsOf:$0)}
+            }
+            return key
+        }
+        for row in sourceRows {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            guard row.kind != "symlink",let key=inode(row),
+                  live.updateValue(row,forKey:Data(row.relativePath.utf8))==nil else {return}
+            inodeCounts[key,default:0]+=1
+            foldCounts[fold(row.relativePath),default:0]+=1
+        }
+        let current=try prepare(db,"""
+            SELECT 1 FROM file_inventory f
+            WHERE f.root_id=?1 AND f.relative_path=?2 AND f.lineage_observed_identity=?3 AND f.kind=?4
+              AND (f.kind='directory' OR (f.file_size=?5 AND f.modified_at=?6 AND f.change_stamp=?7))
+              AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                 WHERE c.root_id=f.root_id AND c.relative_path=f.relative_path
+                   AND c.id>?8 AND c.id<=?9 AND c.kind='upsert' AND c.completed=1 AND c.origin='source_monitor'
+                   AND NOT EXISTS(SELECT 1 FROM change_queue newer WHERE newer.root_id=c.root_id
+                      AND newer.relative_path=c.relative_path AND newer.id>c.id));
+            """)
+        defer {sqlite3_finalize(current)}
+        func freshlyPublished(_ row:TrackedItem,_ floor:Int64)throws->Bool {
+            guard let identity=row.sourceLineageIdentity else {return false}
+            sqlite3_reset(current);sqlite3_clear_bindings(current)
+            defer {sqlite3_reset(current)}
+            try bind(root,1,current,db);try bind(row.relativePath,2,current,db)
+            try bind(try SourceNameLineageStore.identityBytes(identity),3,current,db)
+            try bind(row.kind,4,current,db)
+            guard sqlite3_bind_int64(current,5,row.size)==SQLITE_OK,sqlite3_bind_double(current,6,row.modifiedAt)==SQLITE_OK,
+                  sqlite3_bind_int64(current,8,floor)==SQLITE_OK,sqlite3_bind_int64(current,9,throughID)==SQLITE_OK else {throw fail(db)}
+            try bind(row.changeStamp ?? "",7,current,db)
+            let rc=sqlite3_step(current)
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+            return rc==SQLITE_ROW
+        }
+        let captured=try prepare(db,"SELECT relative_path,kind,identity FROM selective_name_detached WHERE exception_id=?;")
+        defer {sqlite3_finalize(captured)}
+        // Search the existing indexed identity ranges of other roots,
+        // including changed birth timestamps, without reading those trees.
+        let peer=try prepare(db,"""
+            SELECT 1 FROM watched_roots w JOIN file_inventory f ON f.root_id=w.root_id
+            WHERE w.root_id<>?1 AND f.lineage_observed_identity>=?2 AND f.lineage_observed_identity<=?3 LIMIT 1;
+            """)
+        defer {sqlite3_finalize(peer)}
+        func absentEverywhere(_ identity:Data)throws->Bool {
+            let prefix=Data(identity.prefix(16))
+            guard inodeCounts[prefix]==nil else {return false}
+            sqlite3_reset(peer);sqlite3_clear_bindings(peer)
+            defer {sqlite3_reset(peer)}
+            try bind(root,1,peer,db)
+            try bind(prefix+Data(repeating:0,count:17),2,peer,db)
+            try bind(prefix+Data(repeating:255,count:17),3,peer,db)
+            let rc=sqlite3_step(peer)
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+            return rc==SQLITE_DONE
+        }
+        let pending=try prepare(db,"""
+            SELECT c.id,c.relative_path,c.kind,c.origin,
+              EXISTS(SELECT 1 FROM mirror_attempts m WHERE m.job_id=c.id),
+              EXISTS(SELECT 1 FROM retired_delete_evidence r WHERE r.job_id=c.id),
+              EXISTS(SELECT 1 FROM change_queue newer WHERE newer.root_id=c.root_id
+                AND newer.relative_path=c.relative_path AND newer.id>c.id)
+            FROM change_queue c WHERE c.root_id=?1 AND c.completed=0
+              AND (c.relative_path=?2 OR instr(c.relative_path,?2||'/')=1 OR instr(?2,c.relative_path||'/')=1
+                   OR c.relative_path=?3 OR instr(c.relative_path,?3||'/')=1);
+            """)
+        defer {sqlite3_finalize(pending)}
+        let overlaps=try prepare(db,"""
+            SELECT DISTINCT exception_id FROM selective_name_guard WHERE root_id=?1 AND exception_id<>?2
+              AND (folded=?3 OR instr(folded,?3||'/')=1 OR instr(?3,folded||'/')=1
+                OR folded=?4 OR instr(folded,?4||'/')=1 OR instr(?4,folded||'/')=1);
+            """)
+        defer {sqlite3_finalize(overlaps)}
+        let child=try prepare(db,"""
+            SELECT e.original_path,e.identity,e.observed_sequence,e.state
+            FROM selective_name_exception e JOIN selective_name_exception p ON p.id=?1
+            JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=e.original_path AND r.identity=e.identity
+            JOIN selective_smb_quarantine h ON h.root_id=e.root_id AND h.path=e.original_path
+            WHERE e.id=?2 AND e.root_id=p.root_id AND e.source_binding=p.source_binding AND e.target_binding=p.target_binding
+              AND e.kind='file' AND e.observed_sequence>=p.observed_sequence AND e.observed_sequence<?3
+              AND ((e.state='missing' AND e.current_path IS NULL) OR
+                   (e.state='incompatible' AND e.current_path=e.original_path))
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_detached d WHERE d.exception_id=e.id
+                 AND (d.relative_path<>e.original_path OR d.kind<>'file' OR d.identity IS NOT e.identity))
+              AND NOT EXISTS(SELECT 1 FROM selective_name_exception x WHERE x.id<>e.id AND x.root_id=e.root_id AND x.identity=e.identity);
+            """)
+        defer {sqlite3_finalize(child)}
+        for (id,path,literal,floor) in entries {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            let key=Data(path.utf8),prefix=key+Data([47]),oldKey=Data(literal.utf8),oldPrefix=oldKey+Data([47])
+            guard live[key]?.kind=="directory",foldCounts[fold(path)]==1,live[oldKey]==nil,
+                  !live.keys.contains(where:{$0.starts(with:oldPrefix)}),let remoteRows=targetRows[path] else {continue}
+            var remote:[Data:TrackedItem]=[:],remoteFolds=Set<String>(),safe=true
+            for row in remoteRows {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                let p=Data(row.relativePath.utf8)
+                guard p==key || p.starts(with:prefix),WindowsPathSafety.validRelativePath(row.relativePath),
+                      remote.updateValue(row,forKey:p)==nil,remoteFolds.insert(fold(row.relativePath)).inserted else {safe=false;break}
+            }
+            guard safe else {continue}
+            var removed:[Data:Data]=[:],rootSeen=false
+            sqlite3_reset(captured);sqlite3_clear_bindings(captured)
+            guard sqlite3_bind_int64(captured,1,id)==SQLITE_OK else {throw fail(db)}
+            var step=sqlite3_step(captured)
+            while step==SQLITE_ROW {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                let old=try string(captured,0),kind=try string(captured,1),p=Data(old.utf8)
+                guard (p==key || p.starts(with:prefix)),WindowsPathSafety.validRelativePath(old),
+                      sqlite3_column_bytes(captured,2)==33,let pointer=sqlite3_column_blob(captured,2) else {safe=false;break}
+                let identity=Data(bytes:pointer,count:33)
+                if p==key {rootSeen=true}
+                if let row=live[p] {
+                    guard row.kind==kind,let actual=row.sourceLineageIdentity,
+                          try SourceNameLineageStore.identityBytes(actual)==identity else {safe=false;break}
+                } else {
+                    guard p != key,kind=="file",foldCounts[fold(old)]==nil,
+                          try absentEverywhere(identity) else {safe=false;break}
+                    removed[p]=identity
+                }
+                step=sqlite3_step(captured)
+            }
+            sqlite3_reset(captured)
+            guard safe,step==SQLITE_DONE,rootSeen,!removed.isEmpty else {continue}
+            // All live members (including additions) must have a fresh
+            // completed upload and the same exact current destination.
+            for (p,row) in live where p==key || p.starts(with:prefix) {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                guard WindowsPathSafety.validRelativePath(row.relativePath),foldCounts[fold(row.relativePath)]==1,
+                      let dst=remote[p],row.kind==dst.kind,
+                      (row.kind=="directory" || (row.kind=="file" && row.size==dst.size && abs(row.modifiedAt-dst.modifiedAt)<=2)),
+                      try freshlyPublished(row,floor) else {safe=false;break}
+            }
+            guard safe,remote.keys.allSatisfy({live[$0] != nil || (removed[$0] != nil && remote[$0]?.kind=="file")}) else {continue}
+            // Every absent captured file must have exactly one current
+            // ordinary source-monitor DELETE. Nothing is acknowledged.
+            sqlite3_reset(pending);sqlite3_clear_bindings(pending)
+            try bind(root,1,pending,db);try bind(path,2,pending,db);try bind(literal,3,pending,db)
+            var seen=Set<Data>()
+            step=sqlite3_step(pending)
+            while step==SQLITE_ROW {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                let job=sqlite3_column_int64(pending,0),p=Data(try string(pending,1).utf8)
+                let kind=try string(pending,2),origin=try string(pending,3)
+                guard job>floor,job<=throughID,kind=="delete",origin=="source_monitor",removed[p] != nil,
+                      seen.insert(p).inserted,(4...6).allSatisfy({sqlite3_column_int(pending,Int32($0))==0}) else {safe=false;break}
+                step=sqlite3_step(pending)
+            }
+            sqlite3_reset(pending)
+            guard safe,step==SQLITE_DONE,seen==Set(removed.keys) else {continue}
+            // Every overlapping child owner must be an exact retired
+            // literal file from this excursion, not an independent move.
+            sqlite3_reset(overlaps);sqlite3_clear_bindings(overlaps)
+            try bind(root,1,overlaps,db);try bind(fold(path),3,overlaps,db);try bind(fold(literal),4,overlaps,db)
+            guard sqlite3_bind_int64(overlaps,2,id)==SQLITE_OK else {throw fail(db)}
+            var owners=Set<Int64>()
+            step=sqlite3_step(overlaps)
+            while step==SQLITE_ROW {
+                owners.insert(sqlite3_column_int64(overlaps,0));step=sqlite3_step(overlaps)
+            }
+            sqlite3_reset(overlaps)
+            guard step==SQLITE_DONE,owners.count<=32 else {continue}
+            for owner in owners {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                sqlite3_reset(child);sqlite3_clear_bindings(child)
+                guard sqlite3_bind_int64(child,1,id)==SQLITE_OK,sqlite3_bind_int64(child,2,owner)==SQLITE_OK,
+                      sqlite3_bind_int64(child,3,throughID)==SQLITE_OK else {throw fail(db)}
+                let rc=sqlite3_step(child)
+                guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+                guard rc==SQLITE_ROW,sqlite3_column_bytes(child,1)==33,let pointer=sqlite3_column_blob(child,1) else {safe=false;break}
+                let old=try string(child,0),p=Data(old.utf8),identity=Data(bytes:pointer,count:33)
+                let childFloor=sqlite3_column_int64(child,2),state=try string(child,3)
+                guard p.starts(with:oldPrefix),!WindowsPathSafety.validRelativePath(old),live[p]==nil,
+                      let fixed=String(data:key+Data(p.dropFirst(oldKey.count)),encoding:.utf8),
+                      WindowsPathSafety.validRelativePath(fixed) else {safe=false;break}
+                let fixedKey=Data(fixed.utf8)
+                if let row=live[fixedKey] {
+                    guard state=="incompatible",row.kind=="file",let actual=row.sourceLineageIdentity,
+                          try SourceNameLineageStore.identityBytes(actual)==identity,
+                          inodeCounts[Data(identity.prefix(16))]==1,try freshlyPublished(row,childFloor) else {safe=false;break}
+                } else {
+                    guard state=="missing",removed[fixedKey]==identity else {safe=false;break}
+                }
+                guard sqlite3_step(child)==SQLITE_DONE else {throw fail(db)}
+            }
+            sqlite3_reset(child)
+            guard safe,shouldContinue() else {continue}
+            // Receipts and quarantine were checked for EVERY invalid
+            // spelling. Keep the durable literal veto. Release only this
+            // group; normal mirror still verifies each actual deletion.
+            for owner in owners.union([id]).sorted() {
+                for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+                    let column=table=="selective_name_exception" ? "id":"exception_id"
+                    let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
+                    defer {sqlite3_finalize(remove)}
+                    guard sqlite3_bind_int64(remove,1,owner)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else {throw fail(db)}
+                }
+            }
+        }
+    }
+
     // Compatible moves use the existing copy-first mirror cycle.
     // An intermediate spelling requires an exact retired-invalid receipt;
     // remount, ambiguous alias, missing identity and old records remain held.
@@ -1405,7 +1667,13 @@ enum SelectiveNameExceptionStore {
         guard found else { return [] }
         let q=try prepare(db,"""
             SELECT DISTINCT e.current_path FROM selective_name_exception e
-            WHERE e.root_id=?1 AND e.state='moved' AND e.current_path IS NOT NULL AND e.observed_sequence IS NOT NULL
+            WHERE e.root_id=?1 AND e.current_path IS NOT NULL AND e.observed_sequence IS NOT NULL
+              AND (e.state='moved' OR (e.state='returned' AND e.kind='directory' AND e.current_path=e.original_path
+                 AND EXISTS(SELECT 1 FROM selective_name_guard g JOIN selective_retired_invalid r
+                    ON r.exception_id=g.exception_id AND r.path=g.path AND r.identity=e.identity
+                    WHERE g.exception_id=e.id AND g.path<>e.original_path)
+                 AND EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                    AND c.kind='delete' AND instr(c.relative_path,e.original_path||'/')=1)))
               AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path<>e.original_path AND g.path<>e.current_path
                 AND NOT EXISTS(SELECT 1 FROM selective_retired_invalid r WHERE r.exception_id=e.id AND r.path=g.path AND r.identity=e.identity))
               AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id);
