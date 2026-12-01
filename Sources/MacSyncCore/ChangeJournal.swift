@@ -2367,12 +2367,6 @@ public final class ChangeJournal {
         }
     }
 
-    /// Non-destructive cycle-end reconciliation, independent of mirror
-    /// consent. Only inspect the rectified sibling and its own subtree.
-    /// No new full archive scan or SHA-256; Quick remains the fallback.
-    /// A large/unstable subtree or any ambiguous alias is left untouched.
-    @discardableResult
-
     /// A reciprocal swap can finish with no DELETE jobs at all. Verify only
     /// the two affected subtrees. Never change filesystem contents here.
     private func reconcileReciprocalSwapsAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
@@ -2468,6 +2462,11 @@ public final class ChangeJournal {
         }
     }
 
+    /// Non-destructive cycle-end reconciliation, independent of mirror
+    /// consent. Only inspect the rectified sibling and its own subtree.
+    /// No new full archive scan or SHA-256; Quick remains the fallback.
+    /// A large/unstable subtree or any ambiguous alias is left untouched.
+    @discardableResult
     public func reconcileRectifiedNamesAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
             shouldContinue:()->Bool={true},onProbe:((String,Int,Int)->Void)?=nil)throws->Int {
         guard let connection,try SelectiveNameExceptionStore.installed(connection),
