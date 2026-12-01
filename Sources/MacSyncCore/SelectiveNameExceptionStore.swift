@@ -1563,19 +1563,24 @@ enum SelectiveNameExceptionStore {
                   oldFold != newFold,!oldFold.hasPrefix(newFold+"/"),!newFold.hasPrefix(oldFold+"/"),
                   !foldCounts.keys.contains(where:{$0==oldFold || $0.hasPrefix(oldFold+"/")}),
                   let remoteRows=targetRows[current] else { continue }
-            // Do not release overlapping independent exceptions.
+            // Collect overlapping owners, but never ignore their veto.
+            // A nested leaf may be resolved as part of this SAME proof only
+            // after every captured parent member has independently matched.
             let overlap=try prepare(db,"""
-                SELECT 1 FROM selective_name_guard g WHERE g.root_id=?1 AND g.exception_id<>?2
+                SELECT DISTINCT g.exception_id FROM selective_name_guard g WHERE g.root_id=?1 AND g.exception_id<>?2
                   AND (g.folded=?3 OR instr(g.folded,?3||'/')=1 OR instr(?3,g.folded||'/')=1
-                    OR g.folded=?4 OR instr(g.folded,?4||'/')=1 OR instr(?4,g.folded||'/')=1) LIMIT 1;
+                    OR g.folded=?4 OR instr(g.folded,?4||'/')=1 OR instr(?4,g.folded||'/')=1);
                 """)
             defer { sqlite3_finalize(overlap) }
             try bind(root,1,overlap,db)
             guard sqlite3_bind_int64(overlap,2,id)==SQLITE_OK else { throw fail(db) }
             try bind(oldFold,3,overlap,db);try bind(newFold,4,overlap,db)
-            let overlapResult=sqlite3_step(overlap)
-            guard overlapResult==SQLITE_ROW || overlapResult==SQLITE_DONE else { throw fail(db) }
-            guard overlapResult==SQLITE_DONE else { continue }
+            var owners=Set<Int64>(),overlapResult=sqlite3_step(overlap)
+            while overlapResult==SQLITE_ROW {
+                owners.insert(sqlite3_column_int64(overlap,0));overlapResult=sqlite3_step(overlap)
+            }
+            guard overlapResult==SQLITE_DONE else { throw fail(db) }
+            guard owners.count<=32,!birthChanged || owners.isEmpty else {continue}
             var remote:[Data:TrackedItem]=[:],remoteFolds:[String:Int]=[:]
             var safe=true
             for row in remoteRows {
@@ -1638,6 +1643,68 @@ enum SelectiveNameExceptionStore {
             guard step==SQLITE_DONE else { throw fail(db) }
             sqlite3_reset(proof);sqlite3_reset(captured)
             guard safe,rootSeen,count>0,(!birthChanged || count==1) else { continue }
+            // An independently recorded, rectified child of this moved
+            // directory can otherwise deadlock with the parent's guard.
+            // Every allowed child must be one of the ALREADY matched full
+            // identities, with its own later publication and exact receipt.
+            // Any other owner keeps the entire group held.
+            if !owners.isEmpty {
+                guard live[newKey]?.kind=="directory" else {continue}
+                let child=try prepare(db,"""
+                    SELECT e.original_path,e.current_path,e.identity
+                    FROM selective_name_exception e
+                    JOIN selective_name_exception parent ON parent.id=?1
+                    JOIN directory_bindings s ON s.root_id=e.root_id AND s.role='source' AND s.stamp=e.source_binding
+                    JOIN directory_bindings t ON t.root_id=e.root_id AND t.role='target' AND t.stamp=e.target_binding
+                    JOIN file_inventory f ON f.root_id=e.root_id AND f.relative_path=e.current_path
+                        AND f.kind='file' AND f.lineage_observed_identity=e.identity
+                    JOIN selective_retired_invalid r ON r.exception_id=e.id AND r.path=e.original_path AND r.identity=e.identity
+                    JOIN selective_smb_quarantine h ON h.root_id=e.root_id AND h.path=r.path
+                    WHERE e.id=?2 AND e.root_id=parent.root_id AND e.source_binding=parent.source_binding
+                      AND e.target_binding=parent.target_binding AND t.stamp=?3
+                      AND e.kind='file' AND e.state='moved' AND e.observed_sequence IS NOT NULL
+                      AND e.observed_sequence>=parent.observed_sequence
+                      AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id=e.id)
+                      AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.original_path)
+                      AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id AND g.path=e.current_path)
+                      AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=e.id
+                         AND g.path<>e.original_path AND g.path<>e.current_path)
+                      AND NOT EXISTS(SELECT 1 FROM selective_name_detached d WHERE d.exception_id=e.id
+                         AND (d.relative_path<>e.original_path OR d.kind<>'file' OR d.identity IS NOT e.identity))
+                      AND NOT EXISTS(SELECT 1 FROM selective_name_exception x WHERE x.root_id=e.root_id
+                         AND x.id<>e.id AND x.identity=e.identity)
+                      AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.root_id=e.root_id AND c.completed=0
+                         AND (c.relative_path=e.original_path OR c.relative_path=e.current_path))
+                      AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                         WHERE c.root_id=e.root_id AND c.relative_path=e.current_path AND c.id>e.observed_sequence
+                           AND c.completed=1 AND c.kind='upsert' AND c.origin='source_monitor'
+                           AND NOT EXISTS(SELECT 1 FROM change_queue later WHERE later.root_id=c.root_id
+                              AND later.relative_path=c.relative_path AND later.id>c.id));
+                    """)
+                defer {sqlite3_finalize(child)}
+                for owner in owners {
+                    guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                    sqlite3_reset(child);sqlite3_clear_bindings(child)
+                    guard sqlite3_bind_int64(child,1,id)==SQLITE_OK,sqlite3_bind_int64(child,2,owner)==SQLITE_OK else {throw fail(db)}
+                    try bind(verifiedTarget,3,child,db)
+                    let rc=sqlite3_step(child)
+                    guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+                    guard rc==SQLITE_ROW else {safe=false;break}
+                    let literal=try string(child,0),fixed=try string(child,1)
+                    let fixedKey=Data(fixed.utf8),literalKey=Data(literal.utf8)
+                    guard literalKey.starts(with:newKey+Data([47])),fixedKey.starts(with:newKey+Data([47])),
+                          !WindowsPathSafety.validRelativePath(literal),WindowsPathSafety.validRelativePath(fixed),
+                          matchedPaths.contains(fixedKey),live[literalKey]==nil,
+                          exact((literal as NSString).deletingLastPathComponent,(fixed as NSString).deletingLastPathComponent),
+                          NameRectification.proposedName((literal as NSString).lastPathComponent).map({exact($0,(fixed as NSString).lastPathComponent)})==true,
+                          sqlite3_column_bytes(child,2)==33,let pointer=sqlite3_column_blob(child,2),
+                          let liveItem=live[fixedKey],let identity=liveItem.sourceLineageIdentity,
+                          try SourceNameLineageStore.identityBytes(identity)==Data(bytes:pointer,count:33)
+                    else {safe=false;break}
+                    guard sqlite3_step(child)==SQLITE_DONE else {throw fail(db)}
+                }
+                guard safe else {continue}
+            }
 
             // Preserve each intermediate literal veto independently. This
             // does not establish literal absence on the SMB server.
@@ -1662,11 +1729,13 @@ enum SelectiveNameExceptionStore {
             }
             // Remove only the selective veto. The ordinary mirror still
             // independently checks every old path, current job and authorization.
-            for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
-                let column=table=="selective_name_exception" ? "id":"exception_id"
-                let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
-                defer { sqlite3_finalize(remove) }
-                guard sqlite3_bind_int64(remove,1,id)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else { throw fail(db) }
+            for owner in owners.union([id]).sorted() {
+                for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+                    let column=table=="selective_name_exception" ? "id":"exception_id"
+                    let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
+                    defer { sqlite3_finalize(remove) }
+                    guard sqlite3_bind_int64(remove,1,owner)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else { throw fail(db) }
+                }
             }
         }
     }

@@ -485,8 +485,16 @@ final class SelectiveNameExceptionTests:XCTestCase {
             guard sqlite3_open_v2(path,&handle,SQLITE_OPEN_READWRITE,nil)==SQLITE_OK,let db=handle else {throw JournalError.database("Test open failed")}
             defer {sqlite3_close(db)}
             XCTAssertEqual(sqlite3_exec(db,"DELETE FROM selective_invalid_upload WHERE path IN ('phone.','phone./sub','phone./sub/photo-0.jpg');",nil,nil,nil),SQLITE_OK)
-            try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0.jpg"),to:bad.appendingPathComponent("sub/photo-0?.jpg"))
-            _=try inventory.reconcile(rootID:"photos",root:source,eventID:2)
+            let new=bad.appendingPathComponent("sub/photo-0?.jpg")
+            try fm.moveItem(at:bad.appendingPathComponent("sub/photo-0.jpg"),to:new)
+            // Test the fallback in isolation, before observe() can create
+            // a new, independent exact detached-leaf association.
+            let row=try XCTUnwrap(LocalScanner.scan(root:source,subtree:new,collectSourceLineageIdentity:true).first)
+            XCTAssertEqual(sqlite3_exec(db,"BEGIN IMMEDIATE;",nil,nil,nil),SQLITE_OK)
+            defer {sqlite3_exec(db,"ROLLBACK;",nil,nil,nil)}
+            let sourceBinding=try DirectoryBinding.encoded(source)
+            XCTAssertFalse(try SelectiveNameExceptionStore.canMarkSpeculative(db,root:"photos",source:sourceBinding,
+                row:row,departingPath:"phone./sub/photo-0.jpg"))
             XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_invalid_upload WHERE path='phone./sub/photo-0?.jpg'"),0)
         }
     }

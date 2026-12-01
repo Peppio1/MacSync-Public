@@ -1,0 +1,66 @@
+name: MacSync v0.19.8 jointly verified nested guard group
+on:
+  push:
+    branches: [probe-v0198-nested-guard-group]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Exact invalid job evidence and safety
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/testV0198.*|SelectiveNameExceptionTests/testProvenNewInvalidJobsRetireWithoutInventingDeletes|SelectiveNameExceptionTests/testRestorationComparisonPreservesChangedRemovedAndAddedFiles|SelectiveNameExceptionTests/testNewInvalidAndRollbackRetainEvidenceWithoutAssumingRemoteAbsence|SelectiveNameExceptionTests/testReusedOriginalCannotOverwriteRetainedServerCopy|SelectiveNameExceptionTests/testActualDeletionNeedsCompleteCurrentScanAndNoMovedDescendants'
+      - name: Remaining complex paths with proof traces
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(03|04|07|08|11|12|26|28|29|35)Local'
+      - name: Actual photo workflow - modified files, incompatible names, collision, return
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198PhotoWorkflow(Before|After|Collision|CollisionMissing|Roundtrip)Local'
+      - name: Previously solved two-source checks
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198UserCombinedLocal|RealNameReproductionTests/testV0198RepeatedIncompatibleRenameLocal|RealNameReproductionTests/testV0198RepeatedMirrorOffLocal'
+  smb-safety:
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    env:
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Remaining complex SMB paths with proof traces
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198Checklist(03|04|07|08|11|12|26|28|29|35)SMB'
+      - name: Actual SMB photo workflow - modified files, incompatible names, collision, return
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198PhotoWorkflow(Before|After|Collision|CollisionMissing|Roundtrip)SMB'
+      - name: Previously solved SMB checks
+        if: always()
+        run: swift test --cache-path "$RUNNER_TEMP/macsync-spm-cache" -Xswiftc -warnings-as-errors --filter 'RealNameReproductionTests/testV0198UserCombinedSMB|RealNameReproductionTests/testV0198RepeatedIncompatibleRenameSMB|RealNameReproductionTests/testV0198RepeatedMirrorOffSMB'
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh

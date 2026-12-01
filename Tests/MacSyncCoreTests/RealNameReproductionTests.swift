@@ -893,6 +893,8 @@ final class RealNameReproductionTests: XCTestCase {
                     for sql in [
                         "SELECT id,root_id,kind,state,original_path,current_path,hex(identity),observed_sequence FROM selective_name_exception ORDER BY id",
                         "SELECT exception_id,path FROM selective_name_guard ORDER BY exception_id,path",
+                        "SELECT exception_id,sequence FROM selective_move_floor ORDER BY exception_id",
+                        "SELECT exception_id,path,delete_job,restore_job FROM selective_restore_proof ORDER BY exception_id,path",
                         "SELECT exception_id,relative_path,kind,hex(identity) FROM selective_name_detached ORDER BY exception_id,relative_path",
                         "SELECT exception_id,path,hex(identity) FROM selective_retired_invalid ORDER BY exception_id,path",
                         "SELECT job_id,root_id,path,hex(identity) FROM selective_invalid_upload ORDER BY job_id",
@@ -1226,6 +1228,7 @@ final class RealNameReproductionTests: XCTestCase {
             let targets=targetNames.map{baseTarget.appendingPathComponent($0)}
             let raws=targetNames.map{baseRaw.appendingPathComponent($0)}
             let large=mode=="realistic"
+            let collision=mode=="collision" || mode=="collision-missing"
             let leafNames=["front.jpg","back.jpg","raw.dng","edit.psd"]
             let sizes=large ? [2_000_000,3_000_000,25_000_000,50_000_000] : [31,47,63,91]
             var original:[String:Data]=[:],edited:[String:Data]=[:]
@@ -1242,7 +1245,7 @@ final class RealNameReproductionTests: XCTestCase {
                 try content.write(to:initialFolder.appendingPathComponent(leafNames[i]))
                 // Non-future mtime, unchanged file is distinguishable by content.
             }
-            if mode=="collision" {
+            if collision {
                 try put("Foto1-/existing.jpg",under:sources[1])
             }
             let inv=try LocalInventory(path:path),j=try ChangeJournal(path:path),log=try SyncActivityLog(path:path)
@@ -1373,7 +1376,7 @@ final class RealNameReproductionTests: XCTestCase {
             try absentScope(0,spelling)
             try exists(1,spelling+"/edit.psd")
             try eventually("SELECT COUNT(*) FROM file_inventory WHERE root_id='prova2' AND relative_path='\(spelling)/edit.psd' AND file_size=\(psd.count)",1)
-            if mode=="after" || mode=="collision" {
+            if mode=="after" || collision {
                 try fm.moveItem(at:sources[1].appendingPathComponent(spelling+"/export.jpg"),to:sources[1].appendingPathComponent(spelling+"/export.jpg "))
                 try fm.moveItem(at:sources[1].appendingPathComponent(spelling),to:sources[1].appendingPathComponent("Foto1."))
                 spelling="Foto1.";finalName="Foto1-"
@@ -1384,7 +1387,7 @@ final class RealNameReproductionTests: XCTestCase {
             // An ordinary cycle is allowed to see invalid names before the
             // operator approves rectification. Never delete the previous
             // server copy while the new mapping has unresolved uploads.
-            if mode=="before" || mode=="after" || mode=="collision" {
+            if mode=="before" || mode=="after" || collision {
                 try eventually("SELECT COUNT(*) FROM source_name_members WHERE root_id='prova1' AND reason<>''",0)
                 try cycle("invalid-after-move")
                 XCTAssertEqual(try disk(raws[0]),retained)
@@ -1392,7 +1395,7 @@ final class RealNameReproductionTests: XCTestCase {
                 XCTAssertTrue(try j.pending().contains{$0.rootID=="prova2" && $0.kind == .upsert})
                 let names=try localNames(1)
                 XCTAssertEqual(names.count,2)
-                if mode=="collision" {
+                if collision {
                     // Corrected folder name already occupied on the new
                     // source. A collision must not merge or overwrite it.
                     let old=try disk(sources[1])
@@ -1410,7 +1413,7 @@ final class RealNameReproductionTests: XCTestCase {
                 }
                 let remaining=try localNames(1)
                 let result=try monitor.rectifyQueuedNames(remaining,pendingOnly:false,shouldContinue:{true})
-                XCTAssertEqual(result.sourceRenamed,mode=="collision" ? 1:2)
+                XCTAssertEqual(result.sourceRenamed,collision ? 1:2)
                 XCTAssertEqual(result.failed,0)
                 try eventually("SELECT COUNT(*) FROM source_name_members WHERE reason<>''",0)
                 try exists(1,finalName+"/edit.psd")
@@ -1423,6 +1426,20 @@ final class RealNameReproductionTests: XCTestCase {
             XCTAssertEqual(partial.failed,0)
             XCTAssertEqual(try disk(raws[0]),retained,"Old copy survives incomplete new upload")
             XCTAssertFalse(try j.pendingUploads(limit:1).isEmpty)
+            if mode=="collision-missing" {
+                let copy=try worker().runCycle(enabled:true)
+                XCTAssertEqual(copy.failed,0)
+                XCTAssertTrue(try j.pendingUploads(limit:1).isEmpty)
+                let missing=raws[1].appendingPathComponent(finalName+"/export.jpg")
+                let data=try Data(contentsOf:missing)
+                let attrs=try fm.attributesOfItem(atPath:missing.path)
+                try fm.removeItem(at:missing)
+                try cycle("collision-missing-leaf")
+                XCTAssertGreaterThan(try scalarForReproduction(path,"SELECT COUNT(*) FROM selective_name_exception WHERE root_id='prova2' AND original_path='Foto1'"),0)
+                XCTAssertTrue(try j.pending().contains{$0.rootID=="prova2" && $0.relativePath=="Foto1" && $0.kind == .delete})
+                try data.write(to:missing)
+                if let date=attrs[.modificationDate] {try fm.setAttributes([.modificationDate:date],ofItemAtPath:missing.path)}
+            }
             try cycle("first-final")
             let actual=try disk(raws[1].appendingPathComponent(finalName))
             XCTAssertEqual(actual,edited,"Edited JPEG/PSD, unchanged DNG, export and removed preview")
@@ -1455,6 +1472,8 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198PhotoWorkflowBeforeSMB()throws {try photoWorkflowCrossRoot("before",smb:true)}
     func testV0198PhotoWorkflowAfterLocal()throws {try photoWorkflowCrossRoot("after",smb:false)}
     func testV0198PhotoWorkflowAfterSMB()throws {try photoWorkflowCrossRoot("after",smb:true)}
+    func testV0198PhotoWorkflowCollisionMissingLocal()throws {try photoWorkflowCrossRoot("collision-missing",smb:false)}
+    func testV0198PhotoWorkflowCollisionMissingSMB()throws {try photoWorkflowCrossRoot("collision-missing",smb:true)}
     func testV0198PhotoWorkflowCollisionLocal()throws {try photoWorkflowCrossRoot("collision",smb:false)}
     func testV0198PhotoWorkflowCollisionSMB()throws {try photoWorkflowCrossRoot("collision",smb:true)}
     func testV0198PhotoWorkflowRoundtripLocal()throws {try photoWorkflowCrossRoot("roundtrip",smb:false)}
