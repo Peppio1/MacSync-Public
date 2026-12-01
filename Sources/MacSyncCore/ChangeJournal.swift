@@ -2372,11 +2372,108 @@ public final class ChangeJournal {
     /// No new full archive scan or SHA-256; Quick remains the fallback.
     /// A large/unstable subtree or any ambiguous alias is left untouched.
     @discardableResult
+
+    /// A reciprocal swap can finish with no DELETE jobs at all. Verify only
+    /// the two affected subtrees. Never change filesystem contents here.
+    private func reconcileReciprocalSwapsAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
+            shouldContinue:()->Bool)throws {
+        guard let connection else {return}
+        let candidates=try SelectiveNameExceptionStore.reciprocalSwapCandidates(connection,throughID:throughID)
+        guard !candidates.isEmpty else {return}
+        try execute("""
+            CREATE TEMP TABLE IF NOT EXISTS rectified_cycle_probe(
+                side INTEGER NOT NULL,path TEXT NOT NULL COLLATE BINARY,kind TEXT NOT NULL,
+                size INTEGER NOT NULL,modified REAL NOT NULL,stamp TEXT,identity BLOB,
+                PRIMARY KEY(side,path)
+            ) WITHOUT ROWID;
+            """)
+        defer {try? execute("DROP TABLE IF EXISTS temp.rectified_cycle_probe;")}
+        func exactDirectory(_ root:URL,_ path:String)throws->URL? {
+            var parent=root
+            for part in path.split(separator:"/").map(String.init) {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                let names=try FileManager.default.contentsOfDirectory(atPath:parent.path).filter{
+                    WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(part)
+                }
+                guard names.count==1,names[0].utf8.elementsEqual(part.utf8) else {return nil}
+                parent.appendPathComponent(part)
+                var st=stat()
+                guard parent.path.withCString({lstat($0,&st)})==0,
+                      st.st_mode & mode_t(S_IFMT)==mode_t(S_IFDIR) else {return nil}
+            }
+            return parent.resolvingSymlinksInPath().path==parent.path ? parent:nil
+        }
+        for candidate in candidates {
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
+            guard let a=mappings.first(where:{$0.rootID==candidate.rootA}),
+                  let b=mappings.first(where:{$0.rootID==candidate.rootB}),
+                  let snapA=try lineageAbsenceSnapshot(rootID:a.rootID),
+                  let snapB=try lineageAbsenceSnapshot(rootID:b.rootID) else {continue}
+            var counts:[Int]=[]
+            try execute("DELETE FROM temp.rectified_cycle_probe;")
+            do {
+                try verifyDirectoryBindings([a,b])
+                for (i,map) in [a,b].enumerated() {
+                    guard ["apfs","hfs","smbfs"].contains(map.targetVolume.fileSystem.lowercased()),
+                          let src=try exactDirectory(map.source,candidate.path),
+                          let dst=try exactDirectory(map.target,candidate.path) else {break}
+                    let side=Int32(i*2)
+                    var localFolds=Set<String>(),remoteFolds=Set<String>()
+                    let count=try stageRectifiedSubtree(root:map.source,subtree:src,side:side,
+                        shouldContinue:shouldContinue,validateRow:{ row in
+                            guard localFolds.insert(WindowsPathSafety.comparisonFold(row.relativePath)).inserted
+                            else {throw MountedCopyError.destinationConflict}
+                        })
+                    let remote=try stageRectifiedSubtree(root:map.target,subtree:dst,side:side+1,
+                        shouldContinue:shouldContinue,validateRow:{ row in
+                            guard remoteFolds.insert(WindowsPathSafety.comparisonFold(row.relativePath)).inserted
+                            else {throw MountedCopyError.destinationConflict}
+                            if map.targetVolume.fileSystem.lowercased()=="smbfs" {
+                                try MirrorDeletionWorker.verifyLiveSMBPublication(map,rows:[row],shouldContinue:shouldContinue)
+                            }
+                        })
+                    guard count>0,count==remote,
+                          try exactDirectory(map.source,candidate.path) != nil,
+                          try exactDirectory(map.target,candidate.path) != nil else {break}
+                    counts.append(count)
+                }
+                guard counts.count==2 else {continue}
+                try verifyDirectoryBindings([a,b])
+            } catch SeedVerificationError.cancelled {throw SeedVerificationError.cancelled}
+            catch {continue}
+            try execute("BEGIN IMMEDIATE TRANSACTION;")
+            var accepted=false
+            do {
+                if shouldContinue(),try lineageAbsenceSnapshot(rootID:a.rootID)==snapA,
+                   try lineageAbsenceSnapshot(rootID:b.rootID)==snapB,
+                   try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
+                   try pendingUploads(limit:1).isEmpty,
+                   try !NameRectification.pendingProtection(journal:self).protects(rootID:a.rootID,path:candidate.path),
+                   try !NameRectification.pendingProtection(journal:self).protects(rootID:b.rootID,path:candidate.path),
+                   try streamedRectifiedSubtreeMatches(rootID:a.rootID,path:candidate.path,count:counts[0],
+                        shouldContinue:shouldContinue,sourceSide:0),
+                   try streamedRectifiedSubtreeMatches(rootID:b.rootID,path:candidate.path,count:counts[1],
+                        shouldContinue:shouldContinue,sourceSide:2) {
+                    accepted=try SelectiveNameExceptionStore.releaseReciprocalSwap(connection,candidate:candidate,
+                        throughID:throughID,countA:counts[0],countB:counts[1],shouldContinue:shouldContinue)
+                }
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                try execute("COMMIT;")
+            } catch {try? execute("ROLLBACK;");throw error}
+            if accepted {
+                try? SyncActivityLog(path:databasePath).record(level:.info,rootID:a.rootID,
+                    action:"selective_reciprocal_swap_released",relativePath:candidate.path,
+                    message:"Identità reciproche verificate: \(counts[0]) + \(counts[1]). Nessuna cancellazione fisica.")
+            }
+        }
+    }
+
     public func reconcileRectifiedNamesAfterCopy(mappings:[MountedFolderMapping],throughID:Int64,
             shouldContinue:()->Bool={true},onProbe:((String,Int,Int)->Void)?=nil)throws->Int {
         guard let connection,try SelectiveNameExceptionStore.installed(connection),
               try queueRebuildToken()==nil,try mirrorBlockReason()==nil,
               try pendingUploads(limit:1).isEmpty,shouldContinue() else {return 0}
+        try reconcileReciprocalSwapsAfterCopy(mappings:mappings,throughID:throughID,shouldContinue:shouldContinue)
         var total=0
         var stagingReady=false
         defer {if stagingReady {try? execute("DROP TABLE IF EXISTS temp.rectified_cycle_probe;")}}
@@ -2595,7 +2692,7 @@ public final class ChangeJournal {
     // Scan callbacks buffer at most 256 records; no main DB writer is held
     // while reading SMB. A failed/interrupted scan discards the entire proof.
     private func stageRectifiedSubtree(root:URL,subtree:URL,side:Int32,
-        shouldContinue:()->Bool)throws->Int {
+        shouldContinue:()->Bool,validateRow:(TrackedItem)throws->Void={_ in})throws->Int {
         let q=try prepare("""
             INSERT INTO temp.rectified_cycle_probe(side,path,kind,size,modified,stamp,identity)
             VALUES(?,?,?,?,?,?,?);
@@ -2626,7 +2723,7 @@ public final class ChangeJournal {
                     try bind(row.kind,at:3,in:q)
                     if let stamp=row.changeStamp {try bind(stamp,at:6,in:q)}
                     else {guard sqlite3_bind_null(q,6)==SQLITE_OK else {throw databaseFailure()}}
-                    if side==0 {
+                    if side%2==0 {
                         guard let identity=row.sourceLineageIdentity else {throw JournalError.database("Missing local identity")}
                         let bytes=try SourceNameLineageStore.identityBytes(identity)
                         let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
@@ -2648,15 +2745,16 @@ public final class ChangeJournal {
         }
         do {
             _=try LocalScanner.scan(root:root,subtree:subtree,excludeManaged:true,
-                preferPOSIXMetadata:side==1,
+                preferPOSIXMetadata:side%2==1,
                 shouldContinue:{shouldContinue() && failure==nil},
                 onItem:{row in
                     guard failure==nil else {return}
+                    do {try validateRow(row)} catch {failure=error;return}
                     buffer.append(row)
                     if buffer.count==256 {
                         do {try flush()} catch {failure=error}
                     }
-                },collectSourceLineageIdentity:side==0,retainRows:false)
+                },collectSourceLineageIdentity:side%2==0,retainRows:false)
         } catch {
             if let failure {throw failure}
             throw error
@@ -2667,31 +2765,34 @@ public final class ChangeJournal {
     }
 
     private func streamedRectifiedSubtreeMatches(rootID:String,path:String,count:Int,
-        shouldContinue:()->Bool)throws->Bool {
-        guard shouldContinue(),count>0 else {return false}
+        shouldContinue:()->Bool,sourceSide:Int32=0)throws->Bool {
+        guard shouldContinue(),count>0,sourceSide==0 || sourceSide==2 else {return false}
         // Both directions: identical exact paths, types, and file metadata.
         // SQL checks are scoped to this temporary subtree, not the archive.
         let pair=try prepare("""
             SELECT 1 FROM temp.rectified_cycle_probe a
-            LEFT JOIN temp.rectified_cycle_probe b ON b.side=1 AND b.path=a.path
-            WHERE a.side=0 AND (b.path IS NULL OR a.kind<>b.kind
+            LEFT JOIN temp.rectified_cycle_probe b ON b.side=?2 AND b.path=a.path
+            WHERE a.side=?1 AND (b.path IS NULL OR a.kind<>b.kind
                 OR (a.kind='file' AND (a.size<>b.size OR abs(a.modified-b.modified)>2)))
             LIMIT 1;
             """)
         defer {sqlite3_finalize(pair)}
+        guard sqlite3_bind_int(pair,1,sourceSide)==SQLITE_OK,
+              sqlite3_bind_int(pair,2,sourceSide+1)==SQLITE_OK else {throw databaseFailure()}
         let pairResult=sqlite3_step(pair)
         guard pairResult==SQLITE_DONE || pairResult==SQLITE_ROW else {throw databaseFailure()}
         guard pairResult==SQLITE_DONE,shouldContinue() else {return false}
         let inventory=try prepare("""
             SELECT 1 FROM temp.rectified_cycle_probe a
             LEFT JOIN file_inventory f ON f.root_id=?1 AND f.relative_path=a.path
-            WHERE a.side=0 AND (f.relative_path IS NULL OR f.kind<>a.kind
+            WHERE a.side=?2 AND (f.relative_path IS NULL OR f.kind<>a.kind
                 OR f.lineage_observed_identity IS NOT a.identity
                 OR (a.kind='file' AND (f.file_size<>a.size OR abs(f.modified_at-a.modified)>=0.002
                     OR f.change_stamp IS NOT a.stamp))) LIMIT 1;
             """)
         defer {sqlite3_finalize(inventory)}
         try bind(rootID,at:1,in:inventory)
+        guard sqlite3_bind_int(inventory,2,sourceSide)==SQLITE_OK else {throw databaseFailure()}
         let result=sqlite3_step(inventory)
         guard result==SQLITE_DONE || result==SQLITE_ROW else {throw databaseFailure()}
         guard result==SQLITE_DONE,shouldContinue() else {return false}

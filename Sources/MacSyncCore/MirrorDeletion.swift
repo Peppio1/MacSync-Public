@@ -733,10 +733,10 @@ public final class MirrorDeletionWorker {
     /// No ordinary upload or full archive audit uses this check. This is
     /// a liveness check, not a byte-for-byte content verification or a
     /// guarantee against arbitrary concurrent server-side modifications.
-    private func verifyLiveSMBPublication(_ mapping:MountedFolderMapping,
-                                          rows:[TrackedItem])throws {
+    static func verifyLiveSMBPublication(_ mapping:MountedFolderMapping,
+                                          rows:[TrackedItem],shouldContinue:()->Bool)throws {
         for row in rows {
-            guard !cancellation.isCancelled,operationAllowed() else {throw SeedVerificationError.cancelled}
+            guard shouldContinue() else {throw SeedVerificationError.cancelled}
             if row.kind=="directory" {continue}
             guard row.kind=="file",let expected=row.verificationFingerprint,
                   expected.size>=0 else {throw SeedVerificationError.changedDuringRead}
@@ -865,7 +865,8 @@ public final class MirrorDeletionWorker {
                                     relativePath:path,message:"Verifica eccezionale del nuovo percorso per contenuto")
                             }
                             if mapping.targetVolume.fileSystem.lowercased()=="smbfs" {
-                                do {try verifyLiveSMBPublication(mapping,rows:remote)}
+                                do {try Self.verifyLiveSMBPublication(mapping,rows:remote,
+                                    shouldContinue:{!self.cancellation.isCancelled && self.operationAllowed()})}
                                 catch SeedVerificationError.cancelled {throw SeedVerificationError.cancelled}
                                 catch {
                                     try? log.record(level:.warning,rootID:job.rootID,action:"smb_publication_probe_held",

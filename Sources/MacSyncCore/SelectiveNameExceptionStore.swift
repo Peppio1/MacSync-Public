@@ -2274,6 +2274,136 @@ enum SelectiveNameExceptionStore {
     /// identity even after every captured object was published elsewhere.
     /// Discover only these exact conflicts, not arbitrary name exceptions.
     /// No pending DELETE is acknowledged and no remote file is removed.
+
+    struct ReciprocalSwap:Equatable {
+        let first:Int64
+        let second:Int64
+        let rootA:String
+        let rootB:String
+        let path:String
+    }
+
+    /// Both missing directory identities must now occupy each other's
+    /// exact compatible original spelling, never just a matching basename.
+    static func reciprocalSwapCandidates(_ db:OpaquePointer,throughID:Int64)throws->[ReciprocalSwap] {
+        guard try installed(db),try restorationInstalled(db) else {return []}
+        let q=try prepare(db,"""
+            SELECT a.id,b.id,a.root_id,b.root_id,a.original_path
+            FROM selective_name_exception a
+            JOIN selective_name_exception b ON a.id<b.id AND a.root_id<>b.root_id
+                AND a.original_path=b.original_path
+                AND a.source_binding<>b.source_binding AND a.target_binding<>b.target_binding
+            JOIN file_inventory x ON x.root_id=a.root_id AND x.relative_path=a.original_path
+                AND x.kind='directory' AND x.lineage_observed_identity=b.identity
+            JOIN file_inventory y ON y.root_id=b.root_id AND y.relative_path=b.original_path
+                AND y.kind='directory' AND y.lineage_observed_identity=a.identity
+            JOIN directory_bindings sa ON sa.root_id=a.root_id AND sa.role='source' AND sa.stamp=a.source_binding
+            JOIN directory_bindings sb ON sb.root_id=b.root_id AND sb.role='source' AND sb.stamp=b.source_binding
+            JOIN directory_bindings ta ON ta.root_id=a.root_id AND ta.role='target' AND ta.stamp=a.target_binding
+            JOIN directory_bindings tb ON tb.root_id=b.root_id AND tb.role='target' AND tb.stamp=b.target_binding
+            WHERE a.kind='directory' AND b.kind='directory' AND a.state='missing' AND b.state='missing'
+              AND a.current_path IS NULL AND b.current_path IS NULL
+              AND a.identity<>b.identity AND length(a.identity)=33 AND length(b.identity)=33
+              AND a.observed_sequence IS NOT NULL AND b.observed_sequence IS NOT NULL
+              AND a.observed_sequence<?1 AND b.observed_sequence<?1
+              AND NOT EXISTS(SELECT 1 FROM selective_remount_hold h WHERE h.exception_id IN (a.id,b.id))
+              AND NOT EXISTS(SELECT 1 FROM selective_name_exception e WHERE e.id NOT IN (a.id,b.id)
+                    AND e.identity IN (a.identity,b.identity))
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=a.id AND g.path=a.original_path)
+              AND EXISTS(SELECT 1 FROM selective_name_guard g WHERE g.exception_id=b.id AND g.path=b.original_path)
+              AND NOT EXISTS(SELECT 1 FROM selective_name_guard g WHERE
+                  (g.exception_id=a.id AND g.path<>a.original_path) OR
+                  (g.exception_id=b.id AND g.path<>b.original_path))
+              AND NOT EXISTS(SELECT 1 FROM change_queue c WHERE c.completed=0 AND
+                  (c.kind='upsert' OR c.root_id IN (a.root_id,b.root_id)))
+            ORDER BY a.id,b.id LIMIT 32;
+            """)
+        defer {sqlite3_finalize(q)}
+        guard sqlite3_bind_int64(q,1,throughID)==SQLITE_OK else {throw fail(db)}
+        var out:[ReciprocalSwap]=[],rc=sqlite3_step(q)
+        while rc==SQLITE_ROW {
+            let a=try string(q,2),b=try string(q,3),path=try string(q,4)
+            if WindowsPathSafety.validRelativePath(path),try !rootUncertain(db,root:a),
+               try !rootUncertain(db,root:b) {
+                out.append(.init(first:sqlite3_column_int64(q,0),second:sqlite3_column_int64(q,1),
+                    rootA:a,rootB:b,path:path))
+            }
+            rc=sqlite3_step(q)
+        }
+        guard rc==SQLITE_DONE else {throw fail(db)}
+        return out
+    }
+
+    /// Both scopes were independently staged and checked against the
+    /// exact current inventories. Release BOTH vetoes atomically or neither.
+    /// No DELETE completion, remote rename or filesystem mutation.
+    static func releaseReciprocalSwap(_ db:OpaquePointer,candidate:ReciprocalSwap,
+        throughID:Int64,countA:Int,countB:Int,shouldContinue:()->Bool)throws->Bool {
+        guard sqlite3_get_autocommit(db)==0,shouldContinue(),
+              try reciprocalSwapCandidates(db,throughID:throughID).contains(candidate) else {return false}
+        let overlap=try prepare(db,"""
+            SELECT 1 FROM selective_name_guard g WHERE g.root_id IN (?1,?2)
+              AND g.exception_id NOT IN (?3,?4)
+              AND (g.folded=?5 OR instr(g.folded,?5||'/')=1 OR instr(?5,g.folded||'/')=1) LIMIT 1;
+            """)
+        defer {sqlite3_finalize(overlap)}
+        try bind(candidate.rootA,1,overlap,db);try bind(candidate.rootB,2,overlap,db)
+        guard sqlite3_bind_int64(overlap,3,candidate.first)==SQLITE_OK,
+              sqlite3_bind_int64(overlap,4,candidate.second)==SQLITE_OK else {throw fail(db)}
+        try bind(fold(candidate.path),5,overlap,db)
+        let rc=sqlite3_step(overlap)
+        guard rc==SQLITE_ROW || rc==SQLITE_DONE else {throw fail(db)}
+        guard rc==SQLITE_DONE else {return false}
+        // Every old captured identity uniquely exists on the other source
+        // at the exact same path, with a fresh publication on THAT receiving
+        // root after its own observation floor.
+        let q=try prepare(db,"""
+            SELECT d.relative_path,
+              d.identity IS NOT NULL AND length(d.identity)=33 AND p.identity=d.identity AND p.kind=d.kind
+              AND (SELECT COUNT(*) FROM watched_roots w JOIN file_inventory f
+                   ON f.root_id=w.root_id AND f.lineage_observed_identity=d.identity)=1
+              AND EXISTS(SELECT 1 FROM change_queue c JOIN queue_completion_ledger l ON l.job_id=c.id
+                 WHERE c.root_id=receiver.root_id AND c.relative_path=p.path
+                   AND c.id>receiver.observed_sequence AND c.id<=?4
+                   AND c.kind='upsert' AND c.completed=1 AND c.origin='source_monitor'
+                   AND NOT EXISTS(SELECT 1 FROM change_queue later WHERE later.root_id=c.root_id
+                       AND later.relative_path=c.relative_path AND later.id>c.id))
+            FROM selective_name_detached d
+            JOIN selective_name_exception receiver ON receiver.id=?2
+            LEFT JOIN temp.rectified_cycle_probe p ON p.side=?3 AND p.path=d.relative_path
+            WHERE d.exception_id=?1;
+            """)
+        defer {sqlite3_finalize(q)}
+        for (old,receiver,side,count) in [(candidate.first,candidate.second,Int32(2),countB),
+                                          (candidate.second,candidate.first,Int32(0),countA)] {
+            sqlite3_reset(q);sqlite3_clear_bindings(q)
+            guard sqlite3_bind_int64(q,1,old)==SQLITE_OK,sqlite3_bind_int64(q,2,receiver)==SQLITE_OK,
+                  sqlite3_bind_int(q,3,side)==SQLITE_OK,sqlite3_bind_int64(q,4,throughID)==SQLITE_OK else {throw fail(db)}
+            var matched=0,rootSeen=false,step=sqlite3_step(q)
+            while step==SQLITE_ROW {
+                guard shouldContinue() else {throw SeedVerificationError.cancelled}
+                let path=try string(q,0)
+                guard sqlite3_column_int(q,1)==1,
+                      exact(path,candidate.path) || Data(path.utf8).starts(with:Data((candidate.path+"/").utf8))
+                      else {return false}
+                if exact(path,candidate.path) {rootSeen=true}
+                matched+=1
+                step=sqlite3_step(q)
+            }
+            guard step==SQLITE_DONE else {throw fail(db)}
+            guard rootSeen,matched==count,count>0 else {return false}
+        }
+        for owner in [candidate.first,candidate.second] {
+            for table in ["selective_move_floor","selective_remount_hold","selective_retired_invalid","selective_restore_proof","selective_name_detached","selective_name_guard","selective_name_exception"] {
+                let column=table=="selective_name_exception" ? "id":"exception_id"
+                let remove=try prepare(db,"DELETE FROM "+table+" WHERE "+column+"=?;")
+                defer {sqlite3_finalize(remove)}
+                guard sqlite3_bind_int64(remove,1,owner)==SQLITE_OK,sqlite3_step(remove)==SQLITE_DONE else {throw fail(db)}
+            }
+        }
+        return true
+    }
+
     static func reusedMoveCandidates(_ db:OpaquePointer,root:String,source:String,target:String,throughID:Int64)throws->[InvalidMoveCandidate] {
         guard try installed(db),try restorationInstalled(db),try !rootUncertain(db,root:root) else {return []}
         let q=try prepare(db,"""

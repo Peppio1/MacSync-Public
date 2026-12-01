@@ -1111,12 +1111,25 @@ final class RealNameReproductionTests: XCTestCase {
             case 13:
                 try move(0,"Cartella1/a.jpg","Cartella2/a-nuova.jpg")
                 try move(0,"Cartella1/c.dng","Cartella3/c-nuova.dng")
-            case 14:
+            case 14,38:
                 let tmp=baseSource.appendingPathComponent("swap-temporary")
                 try fm.moveItem(at:sources[0].appendingPathComponent("Cartella1"),to:tmp)
                 try fm.moveItem(at:sources[1].appendingPathComponent("Cartella1"),to:sources[0].appendingPathComponent("Cartella1"))
                 try fm.moveItem(at:tmp,to:sources[1].appendingPathComponent("Cartella1"))
                 try observeBoth()
+                if scenario==38 {
+                    let result=try worker().runCycle(enabled:true)
+                    XCTAssertEqual(result.failed,0)
+                    XCTAssertFalse(result.interrupted)
+                    XCTAssertTrue(try j.pendingUploads(limit:1).isEmpty)
+                    let missing=raws[1].appendingPathComponent("Cartella1/b.jpg")
+                    try fm.removeItem(at:missing)
+                    try cycle("swap-missing-peer-leaf")
+                    XCTAssertEqual(try scalarForReproduction(database,"SELECT COUNT(*) FROM selective_name_exception WHERE original_path='Cartella1'"),2)
+                    XCTAssertFalse(fm.fileExists(atPath:missing.path))
+                    XCTAssertEqual(try tree(raws[0]),try tree(sources[0]))
+                    return
+                }
             case 15,16:
                 try move(0,"Cartella1","Cartella1 ")
                 if scenario==16 {try rectify([0],expect:1)}
@@ -1220,6 +1233,8 @@ final class RealNameReproductionTests: XCTestCase {
     func testV0198Checklist12SMB()throws {try extendedChecklist(12,smb:true)}
     func testV0198Checklist13Local()throws {try extendedChecklist(13,smb:false)}
     func testV0198Checklist13SMB()throws {try extendedChecklist(13,smb:true)}
+    func testV0198Checklist38Local()throws {try extendedChecklist(38,smb:false)}
+    func testV0198Checklist38SMB()throws {try extendedChecklist(38,smb:true)}
     func testV0198Checklist14Local()throws {try extendedChecklist(14,smb:false)}
     func testV0198Checklist14SMB()throws {try extendedChecklist(14,smb:true)}
     func testV0198Checklist15Local()throws {try extendedChecklist(15,smb:false)}
