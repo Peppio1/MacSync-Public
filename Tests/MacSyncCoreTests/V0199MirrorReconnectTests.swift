@@ -116,8 +116,12 @@ final class V0199MirrorReconnectTests: XCTestCase {
         var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(auth)) as? [String: Any])
         payload["cutoff"] = NSNumber(value: try journal.queueSequence() + 100)
         let stale = try JSONDecoder().decode(MirrorAuthorization.self, from: JSONSerialization.data(withJSONObject: payload))
-        XCTAssertThrowsError(try worker(db, map, stale)) { error in
-            XCTAssertTrue(try stale.permitsCopyOnlyAfterPreflightFailure(error, journal:journal, mappings:[map]))
+        do {
+            _ = try worker(db, map, stale)
+            XCTFail("Stale deletion cutoff must reject mirror initialization")
+        } catch {
+            let permitsCopies = try stale.permitsCopyOnlyAfterPreflightFailure(error, journal:journal, mappings:[map])
+            XCTAssertTrue(permitsCopies)
         }
         XCTAssertFalse(try stale.permitsCopyOnlyAfterPreflightFailure(MirrorDeletionFailure.sourceChanged, journal:journal,mappings:[map]))
         try journal.latchMirrorBlock("test safety lock")
