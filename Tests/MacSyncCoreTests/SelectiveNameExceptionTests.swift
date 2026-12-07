@@ -949,6 +949,61 @@ final class SelectiveNameExceptionTests:XCTestCase {
         }
     }
 
+    /// Read-only counts on actual lifecycle evidence, not age-based pruning.
+    private func v0199ProtectionMetrics(_ path:String, phase:String)throws {
+        let exceptions=try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;")
+        let guards=try scalar(path,"SELECT COUNT(*) FROM selective_name_guard;")
+        let detached=try scalar(path,"SELECT COUNT(*) FROM selective_name_detached;")
+        let orphanGuards=try scalar(path,"SELECT COUNT(*) FROM selective_name_guard g LEFT JOIN selective_name_exception e ON e.id=g.exception_id WHERE e.id IS NULL;")
+        let orphanDetached=try scalar(path,"SELECT COUNT(*) FROM selective_name_detached d LEFT JOIN selective_name_exception e ON e.id=d.exception_id WHERE e.id IS NULL;")
+        XCTAssertEqual(orphanGuards,0)
+        XCTAssertEqual(orphanDetached,0)
+        print("V0199_PROTECTION phase=\(phase) exceptions=\(exceptions) guards=\(guards) detached=\(detached) orphan_guards=\(orphanGuards) orphan_detached=\(orphanDetached)")
+    }
+
+    /// Disposable synthetic pressure fixture. Rows deliberately do NOT claim
+    /// valid publication proof and must never be used for actual transfers.
+    /// This probes read-only diagnostic behavior at the reported row counts.
+    func testV0199DiagnosticPressurePreservesProtectionEvidence()throws {
+        guard ProcessInfo.processInfo.environment["MACSYNC_V0199_PRESSURE"]=="1" else {throw XCTSkip("Synthetic pressure opt-in")}
+        try lab { _,_,path,_,journal in
+            var handle:OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(path,&handle,SQLITE_OPEN_READWRITE,nil),SQLITE_OK)
+            let db=try XCTUnwrap(handle)
+            defer {sqlite3_close(db)}
+            func exec(_ sql:String)throws {
+                guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else {throw JournalError.database(String(cString:sqlite3_errmsg(db)))}
+            }
+            try exec("""
+                BEGIN IMMEDIATE;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<95268)
+                INSERT INTO selective_name_exception(id,root_id,source_binding,target_binding,original_path,kind,state)
+                SELECT i,'photos','synthetic-source','synthetic-target','synthetic/folder-'||i,'directory','missing' FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<95271)
+                INSERT INTO selective_name_guard(exception_id,root_id,path,folded)
+                SELECT ((i-1)%95268)+1,'photos','synthetic/guard-'||i,'synthetic/guard-'||i FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<417539)
+                INSERT INTO selective_name_detached(exception_id,relative_path,kind,file_size,modified_at)
+                SELECT ((i-1)%95268)+1,'synthetic/photo-'||i||'.jpg','file',64,1700000000 FROM n;
+                COMMIT;
+                """)
+            let before=try journal.pending()
+            try v0199ProtectionMetrics(path,phase:"synthetic_before")
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_exception;"),95268)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_guard;"),95271)
+            XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM selective_name_detached;"),417539)
+            let diagnostic=DatabaseDiagnosticSnapshot.collect(databasePath:path)
+            print("V0199_PRESSURE complete=\(diagnostic.complete) seconds=\(diagnostic.elapsedSeconds) bytes=\(diagnostic.databaseBytes ?? -1) wal_bytes=\(diagnostic.walBytes ?? -1)")
+            for (table,expected) in [("selective_name_exception",Int64(95268)),("selective_name_guard",95271),("selective_name_detached",417539)] {
+                if let measured=diagnostic.counts[table] {XCTAssertEqual(measured,expected)}
+                XCTAssertEqual(try scalar(path,"SELECT COUNT(*) FROM "+table+";"),expected)
+            }
+            XCTAssertEqual(try journal.pending(),before)
+            try v0199ProtectionMetrics(path,phase:"synthetic_after")
+            print("V0199_PRESSURE_DONE evidence_preserved=true queue_preserved=true")
+        }
+    }
+
     func testRepeated1200ManualCorrectionsPreserveNewFiles()throws {
         guard ProcessInfo.processInfo.environment["MACSYNC_SELECTIVE_BULK"]=="1" else { throw XCTSkip("Bulk selective lab opt-in") }
         try lab { source,_,path,inventory,journal in
@@ -974,6 +1029,7 @@ final class SelectiveNameExceptionTests:XCTestCase {
                 for index in 0..<1200 {
                     XCTAssertEqual(try Data(contentsOf:root.appendingPathComponent("photo-\(index).jpg")),Data("batch-\(batch)-\(index)".utf8))
                 }
+                try v0199ProtectionMetrics(path,phase:"manual_batch_\(batch+1)")
                 print("SELECTIVE_BULK batch=\(batch+1) names=1200 seconds=\(ProcessInfo.processInfo.systemUptime-start)")
             }
             let reopened=try ChangeJournal(path:path)
@@ -1044,6 +1100,7 @@ final class SelectiveNameExceptionTests:XCTestCase {
                 XCTAssertEqual(report.bytesRead,0)
                 XCTAssertEqual(report.queuedRepairs,0)
                 XCTAssertTrue(try journal.pending().isEmpty)
+                try v0199ProtectionMetrics(path,phase:"automatic_batch_\(batch+1)")
                 print("SELECTIVE_AUTO_SOURCE_ONLY batch=\(batch+1) corrected=\(count) rectification_seconds=\(rectificationSeconds) sync_audit_seconds=\(ProcessInfo.processInfo.systemUptime-copyTick)")
             }
         }

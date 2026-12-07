@@ -1,0 +1,47 @@
+name: MacSync v0.19.9 large archive and protection evidence (NO RELEASE)
+on:
+  push:
+    branches: [probe-v0199-large-archive-protection]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  large-archive:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      MACSYNC_SELECTIVE_LARGE: '1'
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require unchanged production code
+        run: test -z "$(git diff --name-only e85aca9c08d2e081086c75706156fc8c61714d40 "$GITHUB_SHA" -- Sources Packaging Package.swift Package.resolved)"
+      - name: Measure 200000 physical archive entries and daily modifications
+        run: |
+          set -euo pipefail
+          swift test --cache-path "$(mktemp -d "$RUNNER_TEMP/macsync-cache.XXXXXX")" --scratch-path "$(mktemp -d "$RUNNER_TEMP/macsync-build.XXXXXX")" -Xswiftc -warnings-as-errors --filter 'SelectiveLargeArchivePerformanceTests/testLargeFinalistArchive' 2>&1 | tee "$RUNNER_TEMP/large.log"
+          grep -F 'SELECTIVE_LARGE_DONE entries=200002 daily_jobs=360 content_bytes_read=0 exceptions=0' "$RUNNER_TEMP/large.log"
+  protection-pressure:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      MACSYNC_SELECTIVE_BULK: '1'
+      MACSYNC_V0199_PRESSURE: '1'
+      MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require unchanged production code
+        run: test -z "$(git diff --name-only e85aca9c08d2e081086c75706156fc8c61714d40 "$GITHUB_SHA" -- Sources Packaging Package.swift Package.resolved)"
+      - name: Measure actual repeated corrections and synthetic diagnostic pressure
+        run: |
+          set -euo pipefail
+          swift test --cache-path "$(mktemp -d "$RUNNER_TEMP/macsync-cache.XXXXXX")" --scratch-path "$(mktemp -d "$RUNNER_TEMP/macsync-build.XXXXXX")" -Xswiftc -warnings-as-errors --filter 'SelectiveNameExceptionTests/test(Repeated1200|V0199DiagnosticPressure)' 2>&1 | tee "$RUNNER_TEMP/pressure.log"
+          grep -F 'V0199_PRESSURE_DONE evidence_preserved=true queue_preserved=true' "$RUNNER_TEMP/pressure.log"
+          grep -F 'V0199_PROTECTION phase=manual_batch_2' "$RUNNER_TEMP/pressure.log"
+          grep -F 'V0199_PROTECTION phase=automatic_batch_2' "$RUNNER_TEMP/pressure.log"
