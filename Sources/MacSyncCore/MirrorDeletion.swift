@@ -240,6 +240,28 @@ public struct MirrorAuthorization: Codable, Equatable, Sendable {
         guard try journal.databaseIdentity() == databaseID,
               try journal.queueSequence() >= cutoff,
               roots.count == mappings.count else { throw MirrorDeletionFailure.noBaseline }
+        return try validatedRootIdentities(journal: journal, mappings: mappings)
+    }
+
+    /// The copy authorization is independent, but only a stale DELETE cutoff
+    /// in the SAME database may degrade a cycle to copies. Never recover from
+    /// a changed database/root, unknown target, safety latch or queue rebuild.
+    /// This does not renew consent or acknowledge any deletion.
+    public func permitsCopyOnlyAfterPreflightFailure(_ error: Error, journal: ChangeJournal,
+                                                     mappings: [MountedFolderMapping]) throws -> Bool {
+        guard let failure = error as? MirrorDeletionFailure, case .noBaseline = failure,
+              !mappings.isEmpty, Set(mappings.map(\.rootID)).count == mappings.count,
+              roots.count == mappings.count,
+              try journal.databaseIdentity() == databaseID,
+              try journal.queueSequence() < cutoff,
+              try journal.queueRebuildToken() == nil,
+              try journal.mirrorBlockReason() == nil else { return false }
+        try journal.verifyDirectoryBindings(mappings, allowNewTarget: false)
+        _ = try validatedRootIdentities(journal: journal, mappings: mappings)
+        return true
+    }
+
+    private func validatedRootIdentities(journal: ChangeJournal, mappings: [MountedFolderMapping]) throws -> [String: MirrorRootIdentity] {
         var result: [String: MirrorRootIdentity] = [:]
         for map in mappings {
             guard let root = roots[map.rootID], root.sourcePath == map.source.path,

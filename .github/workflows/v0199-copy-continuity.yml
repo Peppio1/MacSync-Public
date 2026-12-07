@@ -1,0 +1,80 @@
+name: MacSync v0.19.9 copy continuity and scheduling validation (NO RELEASE)
+on:
+  push:
+    branches: [fix-v0199-copy-continuity-and-schedule]
+    paths:
+      - '.github/workflows/v0199-copy-continuity.yml'
+      - 'Tests/MacSyncCoreTests/V0199MirrorReconnectTests.swift'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      MACSYNC_V0199_REMOUNT: '1'
+      MACSYNC_V0192_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify limited candidate scope
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/fix-v0199-copy-continuity-and-schedule
+          test "$(git diff --name-only af1df34a86d1eb0e55451a6a7bb08d0c68cab51b "$GITHUB_SHA" -- Sources Packaging Package.swift Package.resolved | sort)" = "$(printf '%s\n' Sources/MacSync/MountedCopyController.swift Sources/MacSyncCore/MirrorDeletion.swift | sort)"
+      - name: Prepare pinned Rclone helper
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-rclone"
+          echo "MACSYNC_TEST_RCLONE=$RUNNER_TEMP/macsync-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Install disposable Samba
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install samba
+      - name: Mount genuine SMB filesystem
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Validate same-path SMB reconnect, mixed queue and strict negative cases
+        run: |
+          set -euo pipefail
+          filter='V0199MirrorReconnectTests|MirrorDeletionTests|MountedFolderCopyTests|MountedCopyResilienceTests|DiagnosticReportTests|AutomaticCopyRecoveryScenarioTests|SyncScheduleTests|OperationalSafetyTests|AutomaticCopyReadinessTests'
+          run_tests() {
+            local cache scratch log status
+            cache="$(mktemp -d "$RUNNER_TEMP/macsync-core-cache.XXXXXX")"
+            scratch="$(mktemp -d "$RUNNER_TEMP/macsync-core-build.XXXXXX")"
+            log="$RUNNER_TEMP/macsync-v0199-$1.log"
+            set +e
+            swift test --cache-path "$cache" --scratch-path "$scratch" -Xswiftc -warnings-as-errors --filter "$filter" 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then
+              grep -F 'V0199_NATIVE_STALE_DEVICE remains_blocked=true' "$log"
+              grep -F 'V0199_REPLACEMENT durable_binding=blocked' "$log"
+              grep -F 'V0199_FIXED_REMOUNT mixed_queue_drained=true' "$log"
+              grep -F 'V0199_COPY_ONLY stale_cutoff=true' "$log"
+              return 0
+            fi
+            if grep -F 'failed downloading' "$log" | grep -F 'Sparkle-for-Swift-Package-Manager.zip' | grep -Fq 'already exists in file system'; then
+              return 42
+            fi
+            return "$status"
+          }
+          status=0
+          run_tests first || status=$?
+          if [ "$status" -eq 42 ]; then
+            run_tests retry
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+      - name: Validate previously skipped selective-policy regression
+        env:
+          MACSYNC_INTERNAL_SELECTIVE_NAMES: '1'
+        run: |
+          set -euo pipefail
+          swift test --cache-path "$(mktemp -d "$RUNNER_TEMP/macsync-selective-cache.XXXXXX")" --scratch-path "$(mktemp -d "$RUNNER_TEMP/macsync-selective-build.XXXXXX")" -Xswiftc -warnings-as-errors --filter 'MirrorDeletionTests/testChangedBirthWithDifferentDestinationContentKeepsOriginal' 2>&1 | tee "$RUNNER_TEMP/macsync-selective.log"
+          grep -E 'Executed 1 test, with 0 failures' "$RUNNER_TEMP/macsync-selective.log"
+      - name: Cleanup disposable share
+        if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh

@@ -1017,6 +1017,10 @@ final class MountedCopyController: ObservableObject {
             )
             timer.setEventHandler { [weak self] in
                 guard cancellation.beginCycle() else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.historySessionID == sessionID, self.active else { return }
+                    self.nextScheduledRun = nil
+                }
                 let cycleID = UUID().uuidString
                 log.cycleID=cycleID
                 log.currentJob=nil
@@ -1147,8 +1151,9 @@ final class MountedCopyController: ObservableObject {
                             leeway: .milliseconds(250)
                         )
                         DispatchQueue.main.async { [weak self] in
-                            if !cancellation.isSessionCancelled, self?.active == true {
-                                self?.nextScheduledRun = next
+                            if !cancellation.isSessionCancelled, let self,
+                               self.historySessionID == sessionID, self.active {
+                                self.nextScheduledRun = next
                             }
                         }
                     }
@@ -1226,7 +1231,8 @@ final class MountedCopyController: ObservableObject {
                                 expectedTargetVolume: $0.expected
                             )
                         }
-                        try journal.verifyDirectoryBindings(maps,allowNewTarget:true)
+                        // An existing mirror consent must not register an unknown target.
+                        try journal.verifyDirectoryBindings(maps,allowNewTarget:!policy.enabled)
                         worker = try MountedFolderCopyWorker(
                             journal: journal, log: log, mappings: maps,
                             stageEngine: .applicationDefault()
@@ -1241,26 +1247,38 @@ final class MountedCopyController: ObservableObject {
                         }
                     }
                     guard let worker, !cancellation.isCancelled else { return }
-                    if policy.enabled && mirrorWorker == nil {
-                        mirrorWorker = try MirrorDeletionWorker(
-                            journal: journal,
-                            manifest: RecoveryManifest(path: database.path),
-                            log: log, mappings: maps, policy: policy,
-                            cancellation: cancellation, authorization: authorization,
-                            protections: protections,
-                            transferEngine: .applicationDefault()
-                        )
-                        mirrorWorker?.operationAllowed = { gate.isReady && !cancellation.isCancelled }
-                        try? log.record(
-                            level: .info, rootID: "app", action: "mirror_armed",
-                            message: policy.recoveryEnabled
-                                ? "Mirror attivato con recupero" : "Mirror attivato senza recupero"
-                        )
+                    var mirrorOnlyReason: String?
+                    do {
+                        if policy.enabled && mirrorWorker == nil {
+                            mirrorWorker = try MirrorDeletionWorker(
+                                journal: journal,
+                                manifest: RecoveryManifest(path: database.path),
+                                log: log, mappings: maps, policy: policy,
+                                cancellation: cancellation, authorization: authorization,
+                                protections: protections,
+                                transferEngine: .applicationDefault()
+                            )
+                            mirrorWorker?.operationAllowed = { gate.isReady && !cancellation.isCancelled }
+                            try? log.record(
+                                level: .info, rootID: "app", action: "mirror_armed",
+                                message: policy.recoveryEnabled
+                                    ? "Mirror attivato con recupero" : "Mirror attivato senza recupero"
+                            )
+                        }
+                        try mirrorWorker?.verifyBeforeSynchronization()
+                    } catch {
+                        guard policy.enabled, let authorization,
+                              gate.isReady, !cancellation.isCancelled,
+                              try authorization.permitsCopyOnlyAfterPreflightFailure(error,
+                                  journal:journal,mappings:maps) else { throw error }
+                        mirrorWorker = nil
+                        mirrorOnlyReason = "Autorizzazione cancellazioni non più valida per la coda; copie autorizzate, mirror sospeso"
+                        try? log.record(level:.warning,rootID:"app",action:"mirror_copy_only",
+                                        message:mirrorOnlyReason ?? "")
                     }
-                    try mirrorWorker?.verifyBeforeSynchronization()
                     if StageTransferEngine.applicationDefault().diagnosticName == "rclone-direct" { try journal.clearLegacyPublicationRetries() }
                     let highWater = try journal.queueSequence()
-                    progress.queueCursor=QueueExecutionCursor(upperID:highWater,mirrorCutoff:policy.enabled ? authorization?.queuePreviewCutoff : nil)
+                    progress.queueCursor=QueueExecutionCursor(upperID:highWater,mirrorCutoff:mirrorWorker != nil ? authorization?.queuePreviewCutoff : nil)
                     progress.planned = try journal.plannedUploadCount(throughID:highWater)
                     progress.planned += try mirrorWorker?.plannedCount(throughID:highWater) ?? 0
                     try? log.record(level:.info,rootID:"app",action:"queue_plan",message:"Operazioni pianificate: \(progress.planned) — motore " + StageTransferEngine.applicationDefault().diagnosticName)
@@ -1301,12 +1319,16 @@ final class MountedCopyController: ObservableObject {
                         }
                     )
                     var mirrorSummary = MirrorDeletionSummary()
+                    if let mirrorOnlyReason {
+                        mirrorSummary.blocked = true
+                        mirrorSummary.detail = mirrorOnlyReason
+                    }
                     var expired = 0
                     var absentDeletes=0
                     var priorAbsenceCandidates:[QueuedChange]=[]
                     // Non-mutating acknowledgment is independent of mirror
                     // consent. Bounded page, no recursive destination scan.
-                    if gate.isReady,!cancellation.isCancelled,!summary.interrupted,
+                    if mirrorOnlyReason == nil, gate.isReady,!cancellation.isCancelled,!summary.interrupted,
                        try journal.pendingUploads(limit:1).isEmpty {
                         // Reuse narrow correction evidence before physical mirror work.
                         do {
@@ -1387,7 +1409,7 @@ final class MountedCopyController: ObservableObject {
                     publish(force:true)
                     totals.stats.deletionsBlocked = mirrorSummary.blocked
                     outcomeState = !gate.isReady && !cancellation.isCancelled ? "suspended" : summary.interrupted ? "interrupted" :
-                        (mirrorSummary.blocked ? "suspended" :
+                        (mirrorOnlyReason != nil ? "partial" : mirrorSummary.blocked ? "suspended" :
                          ((summary.failed + summary.deferred + mirrorSummary.deferred > 0) ? "partial" : "completed"))
                     let mirrorDetails = !policy.enabled ? "" :
                         " Specchio: \(mirrorSummary.removed) eliminati, "
@@ -1430,7 +1452,7 @@ final class MountedCopyController: ObservableObject {
                         + "\(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)) trasferiti."
                     DispatchQueue.main.async { [weak self] in
                         guard !cancellation.isCancelled else { return }
-                        self?.status = gate.isReady ? result : "Sincronizzazione sospesa: inventario non pronto; coda conservata"
+                        self?.status = gate.isReady ? (mirrorOnlyReason == nil ? result : result + " Mirror sospeso; cancellazioni in coda.") : "Sincronizzazione sospesa: inventario non pronto; coda conservata"
                         self?.mirrorStatus = policy.enabled ? mirrorDetails : "Cancellazioni speculari disattivate"
                         // History and totals are finalized even for interrupted cycles.
                     }

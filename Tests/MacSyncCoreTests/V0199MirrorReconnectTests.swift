@@ -106,6 +106,40 @@ final class V0199MirrorReconnectTests: XCTestCase {
         print("V0199_REPLACEMENT durable_binding=blocked mirror=blocked")
     }
 
+    func testCopyOnlyForStaleCutoffNeverPermitsDeletionOrIgnoresSafetyLocks() throws {
+        let base = fm.temporaryDirectory.appendingPathComponent("macsync-v0199-" + UUID().uuidString).resolvingSymlinksInPath()
+        defer { try? fm.removeItem(at: base) }
+        let source = base.appendingPathComponent("source"), target = base.appendingPathComponent("target")
+        let db = base.appendingPathComponent("state.sqlite").path
+        let (journal, map, auth) = try prepare(source, target, db)
+        try queueChanges(source, db)
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(auth)) as? [String: Any])
+        payload["cutoff"] = NSNumber(value: try journal.queueSequence() + 100)
+        let stale = try JSONDecoder().decode(MirrorAuthorization.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertThrowsError(try worker(db, map, stale)) { error in
+            XCTAssertTrue(try stale.permitsCopyOnlyAfterPreflightFailure(error, journal:journal, mappings:[map]))
+        }
+        XCTAssertFalse(try stale.permitsCopyOnlyAfterPreflightFailure(MirrorDeletionFailure.sourceChanged, journal:journal,mappings:[map]))
+        try journal.latchMirrorBlock("test safety lock")
+        XCTAssertFalse(try stale.permitsCopyOnlyAfterPreflightFailure(MirrorDeletionFailure.noBaseline, journal:journal,mappings:[map]))
+        try journal.clearMirrorBlock()
+        let foreign = try ChangeJournal(path:base.appendingPathComponent("foreign.sqlite").path)
+        XCTAssertFalse(try stale.permitsCopyOnlyAfterPreflightFailure(MirrorDeletionFailure.noBaseline, journal:foreign,mappings:[map]))
+        let copy = try MountedFolderCopyWorker(journal:journal,log:SyncActivityLog(path:db),
+                                               mappings:[map],minimumStableAge:0)
+        let result = try copy.runCycle(enabled:true)
+        XCTAssertEqual(result.failed,0)
+        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("new.jpg")),Data("new image".utf8))
+        XCTAssertEqual(try Data(contentsOf:target.appendingPathComponent("old.jpg")),Data("old.jpg".utf8))
+        XCTAssertTrue(try journal.pending().contains{$0.kind == .delete && $0.relativePath == "old.jpg"})
+        XCTAssertThrowsError(try worker(db,map,stale))
+        try fm.moveItem(at:target,to:base.appendingPathComponent("previous"))
+        try fm.createDirectory(at:target,withIntermediateDirectories:false)
+        let replacement=try MountedFolderMapping(rootID:"photos",source:source,target:target)
+        XCTAssertThrowsError(try stale.permitsCopyOnlyAfterPreflightFailure(MirrorDeletionFailure.noBaseline,journal:journal,mappings:[replacement]))
+        print("V0199_COPY_ONLY stale_cutoff=true original_preserved=true latch_and_replacement_blocked=true")
+    }
+
     func testActualSMBRemountWithPersistentMirrorAndMixedQueue() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["MACSYNC_V0199_REMOUNT"] == "1" else { throw XCTSkip("Disposable SMB remount opt-in") }
