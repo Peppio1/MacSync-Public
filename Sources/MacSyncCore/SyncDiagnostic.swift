@@ -17,6 +17,14 @@ public enum SyncDiagnostic {
             }
             return "MountedCopyError: " + copy.localizedDescription
         }
+        if let mirror = error as? MirrorDeletionFailure {
+            // A bulk-protection reason can include configuration identifiers;
+            // keep anonymous diagnostics free of arbitrary associated strings.
+            if case .bulkDeletion = mirror {
+                return "MirrorDeletionFailure.bulkDeletion: Cancellazioni massive bloccate"
+            }
+            return "MirrorDeletionFailure [\((error as NSError).code)]: " + clean(mirror.localizedDescription)
+        }
         if let journal=error as? JournalError {
             let message=journal.localizedDescription
             let allowed=["Source root is unavailable or not a directory","Scan path is outside the source root","Source root is not a regular accessible directory","Source root changed during scan","Source scan path inaccessible (filesystem code ","Metadati non disponibili durante la verifica completa","File changed during inventory scan","Cannot enumerate source directory","Riparazioni non accodate: inventario non pronto durante la finalizzazione","Unexpected path outside root","database is locked","database is busy","database disk image is malformed","disk I/O error","database or disk is full"]

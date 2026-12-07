@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import MacSyncCore
 
-/// Diagnostic probes against unmodified v0.19.8. No production authorization
+/// Regression probes for v0.19.9. No production authorization
 /// is altered; synthetic serialized stamps are used only inside disposable tests.
 final class V0199MirrorReconnectTests: XCTestCase {
     private let fm = FileManager.default
@@ -79,8 +79,8 @@ final class V0199MirrorReconnectTests: XCTestCase {
                 XCTFail("Unexpected error: " + SyncDiagnostic.describe(error)); return
             }
             XCTAssertEqual((error as NSError).code, 4)
-            XCTAssertTrue(SyncDiagnostic.describe(error).contains("Causa specifica non disponibile"))
-            print("V0199_SYNTHETIC_REPRO code=4 durable_binding=valid mirror=blocked")
+            XCTAssertTrue(SyncDiagnostic.describe(error).contains("La sorgente non corrisponde più all'inventario"))
+            print("V0199_NATIVE_STALE_DEVICE remains_blocked=true diagnostic=true")
         }
         XCTAssertEqual(try journal.pending(), pending)
         XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("new.jpg").path))
@@ -162,7 +162,43 @@ final class V0199MirrorReconnectTests: XCTestCase {
         XCTAssertEqual(try journal.pending(), pending)
         XCTAssertFalse(fm.fileExists(atPath: raw.appendingPathComponent("new.jpg").path))
         XCTAssertEqual(try Data(contentsOf: raw.appendingPathComponent("old.jpg")), Data("old.jpg".utf8))
-        // Observational probe: a remount may preserve identifiers on this
-        // runner. Do not claim real-world reproduction when it does.
+        XCTAssertTrue(exactBinding, "Same-path fixture must preserve the durable identity")
+        XCTAssertEqual(bindingError, "none")
+        XCTAssertEqual(mirrorError, "none")
+        // Deterministic stale-device test even when the runner reuses st_dev.
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var roots = try XCTUnwrap(payload["roots"] as? [String: Any])
+        var root = try XCTUnwrap(roots["photos"] as? [String: Any])
+        var identity = try XCTUnwrap(root["identity"] as? [String: Any])
+        let device = try XCTUnwrap(identity["targetDevice"] as? NSNumber).uint64Value
+        identity["targetDevice"] = NSNumber(value: device ^ 0x40000000)
+        root["identity"] = identity
+        roots["photos"] = root
+        payload["roots"] = roots
+        let stale = try JSONDecoder().decode(MirrorAuthorization.self, from: JSONSerialization.data(withJSONObject: payload))
+        let resumed = try worker(db, reopened, stale)
+        try resumed.verifyBeforeSynchronization()
+        XCTAssertEqual(stale.queuePreviewCutoff, auth.queuePreviewCutoff)
+        // A stale target inode must never be treated like a mount device change.
+        let inode = try XCTUnwrap(identity["targetInode"] as? NSNumber).uint64Value
+        identity["targetInode"] = NSNumber(value: inode ^ 1)
+        root["identity"] = identity
+        roots["photos"] = root
+        payload["roots"] = roots
+        let wrongInode = try JSONDecoder().decode(MirrorAuthorization.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertThrowsError(try worker(db, reopened, wrongInode))
+        XCTAssertEqual(try journal.pending(), pending)
+        let helper = URL(fileURLWithPath: try XCTUnwrap(env["MACSYNC_TEST_RCLONE"]))
+        let copy = try MountedFolderCopyWorker(journal: journal, log: SyncActivityLog(path: db),
+            mappings: [reopened], minimumStableAge: 0, stageEngine: .rcloneDirect(helper))
+        let uploaded = try copy.runCycle(enabled: true)
+        XCTAssertEqual(uploaded.failed, 0)
+        XCTAssertEqual(try Data(contentsOf: raw.appendingPathComponent("new.jpg")), Data("new image".utf8))
+        let deleted = try resumed.runCycle()
+        XCTAssertEqual(deleted.removed, 1)
+        XCTAssertFalse(fm.fileExists(atPath: raw.appendingPathComponent("old.jpg").path))
+        XCTAssertEqual(try Data(contentsOf: raw.appendingPathComponent("keep.jpg")), Data("keep.jpg".utf8))
+        XCTAssertTrue(try journal.pending().isEmpty)
+        print("V0199_FIXED_REMOUNT mixed_queue_drained=true wrong_inode_blocked=true cutoff_preserved=true")
     }
 }

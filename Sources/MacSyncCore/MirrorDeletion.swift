@@ -247,8 +247,28 @@ public struct MirrorAuthorization: Codable, Equatable, Sendable {
                 throw MirrorDeletionFailure.volumeChanged
             }
             let current = try Self.captureIdentity(map, journal: journal, count: root.identity.baselineCount)
-            guard current == root.identity else { throw MirrorDeletionFailure.sourceChanged }
-            result[map.rootID] = root.identity
+            if current == root.identity {
+                result[map.rootID] = root.identity
+                continue
+            }
+            // A Finder SMB reconnect may allocate a new local st_dev for
+            // the same remote directory. Never relax source identity, target
+            // inode, volume or path; the existing durable target binding
+            // (including birth identity) must match, without registration.
+            let prior = root.identity
+            guard current.device == prior.device, current.inode == prior.inode,
+                  current.volume == prior.volume, current.targetInode == prior.targetInode,
+                  current.targetDevice != prior.targetDevice,
+                  map.targetVolume.fileSystem.lowercased() == "smbfs",
+                  map.targetVolume.isStrongIdentity else {
+                throw MirrorDeletionFailure.sourceChanged
+            }
+            try journal.verifyDirectoryBindings([map], allowNewTarget: false)
+            let confirmed = try Self.captureIdentity(map, journal: journal, count: prior.baselineCount)
+            guard confirmed == current else { throw MirrorDeletionFailure.volumeChanged }
+            // Refresh only the session stamp. Original consent, queue cutoff,
+            // source inventory and every per-operation check remain unchanged.
+            result[map.rootID] = confirmed
         }
         return result
     }
