@@ -1563,6 +1563,15 @@ func macSyncClock(_ date: Date, seconds: Bool = false) -> String {
     formatter.dateFormat = seconds ? "HH:mm:ss" : "HH:mm"
     return formatter.string(from: date)
 }
+/// A daily or weekly slot must not look like the already elapsed hour today.
+func macSyncNextSlotLabel(_ date:Date, now:Date=Date(), calendar:Calendar = .current) -> String {
+    let formatter=DateFormatter()
+    formatter.locale=Locale(identifier:"it_IT")
+    formatter.calendar=calendar
+    formatter.timeZone=calendar.timeZone
+    formatter.dateFormat=calendar.isDate(date,inSameDayAs:now) ? "HH:mm" : "dd/MM/yyyy HH:mm"
+    return formatter.string(from:date)
+}
 func macSyncDateTime(_ date: Date) -> String {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "it_IT")
@@ -1696,7 +1705,7 @@ struct MacSyncSectionShell<Content: View>: View {
                     controls
                     Spacer()
                     if let next {
-                        Label("Prossimo: " + macSyncClock(next), systemImage: "clock")
+                        Label("Prossimo: " + macSyncNextSlotLabel(next), systemImage: "clock")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(MacSyncColors.blue(scheme))
                     } else { Text("Nessun ciclo pianificato").font(.caption).foregroundStyle(.secondary) }

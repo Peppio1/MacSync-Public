@@ -40,7 +40,24 @@ final class MacSyncUIPreviewTests: XCTestCase {
             XCTAssertEqual(previous?.byteCount,75407484)
             XCTAssertEqual(previous?.sha256,"5ad602e21ec77bf9c4eaa79a0999543cee2c006bfe351e3c70fe089f093557bd")
             XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.4")?.version,"0.19.3")
-            XCTAssertNil(SignedRollbackPackage.previous(for:"0.19.6"))
+            XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.6")?.version,"0.19.5")
+            XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.8")?.version,"0.19.7")
+            XCTAssertNil(SignedRollbackPackage.previous(for:"0.19.9"))
+        }
+    }
+
+    func testNextSlotHeaderDistinguishesTomorrowFromToday() async throws {
+        try await MainActor.run {
+            var calendar=Calendar(identifier:.gregorian)
+            calendar.timeZone=try XCTUnwrap(TimeZone(identifier:"Europe/Rome"))
+            let now=try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:2,hour:17,minute:26)))
+            let sameDay=try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:2,hour:18)))
+            let tomorrow=try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:3,hour:17)))
+            let nextWeek=try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:9,hour:17)))
+            XCTAssertEqual(macSyncNextSlotLabel(sameDay,now:now,calendar:calendar),"18:00")
+            XCTAssertEqual(macSyncNextSlotLabel(tomorrow,now:now,calendar:calendar),"03/12/2026 17:00")
+            XCTAssertEqual(macSyncNextSlotLabel(nextWeek,now:now,calendar:calendar),"09/12/2026 17:00")
+            print("V0199_SCHEDULE_HEADER dates_distinguished=true")
         }
     }
 
