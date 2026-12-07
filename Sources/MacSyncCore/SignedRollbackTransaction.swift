@@ -214,7 +214,9 @@ public enum SignedRollbackTransaction {
         // database for its pinned v0.19.6 predecessor as well.
         // v0.19.8 also uses the existing durable schema. Preserve
         // all queue rows, quarantine and guards for its pinned predecessor.
-        if !((installed=="0.19.8" && package.version=="0.19.7") ||
+        // v0.19.9 changes runtime identity validation, not durable schema.
+        if !((installed=="0.19.9" && package.version=="0.19.8") ||
+             (installed=="0.19.8" && package.version=="0.19.7") ||
              (installed=="0.19.7" && package.version=="0.19.6") ||
              (installed=="0.19.6" && package.version=="0.19.5")) {
             try preparePredecessorDatabase(database:current,allowProtectedDeletions:true)

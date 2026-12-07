@@ -42,7 +42,10 @@ final class MacSyncUIPreviewTests: XCTestCase {
             XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.4")?.version,"0.19.3")
             XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.6")?.version,"0.19.5")
             XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.8")?.version,"0.19.7")
-            XCTAssertNil(SignedRollbackPackage.previous(for:"0.19.9"))
+            XCTAssertEqual(SignedRollbackPackage.previous(for:"0.19.9")?.version,"0.19.8")
+            XCTAssertNil(SignedRollbackPackage.previous(for:"0.19.10"))
+            let latestAlert=RollbackConfirmation.make(installed:"0.19.9",previous:"0.19.8")
+            XCTAssertTrue(latestAlert.informativeText.contains("le protezioni già registrate verranno conservate"))
         }
     }
 
